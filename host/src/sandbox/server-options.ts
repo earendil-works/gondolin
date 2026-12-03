@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -8,6 +9,7 @@ import { createRequire } from "node:module";
 import { getHostNodeArchCached, normalizeArchitecture } from "../host/arch.ts";
 import {
   createDefaultLocalEndpoint,
+  listenOnLocalEndpoint,
   normalizeLocalEndpoint,
   type LocalEndpoint,
   type LocalEndpointInput,
@@ -27,6 +29,8 @@ import {
   resolveGuestAssetsSync,
   type GuestAssets,
 } from "../assets.ts";
+import { buildAccelProbeArgs } from "../qemu/accel-probe.ts";
+import { spawnSync } from "node:child_process";
 import { ensureImageSelector, resolveImageSelector } from "../images.ts";
 import {
   DEFAULT_MAX_HTTP_BODY_BYTES,
@@ -854,6 +858,42 @@ type ResolveSandboxServerOptionsDeps = {
   resolveDefaultKrunRunnerPath?: () => string;
 };
 
+/** Windows accel selection: WHPX when the qemu binary lists it AND a real
+ * (paused, q35) probe initializes — otherwise tcg. Mirrors the reference
+ * implementation in the native daemon (gondolind qemu.rs). */
+function selectAccel(targetArch: string, qemuPath: string): string {
+	const hostArch = normalizeArchitecture(getHostNodeArchCached());
+	// the guest manifest names arches daemon-style ("x64"); normalize both.
+	const target = normalizeArchitecture(targetArch) ?? targetArch;
+	if (!hostArch || target !== hostArch) return "tcg";
+	if (process.platform !== "win32") {
+		// posix accelerators are selected by the sandbox controller.
+		return target === "x86_64" && process.platform === "linux"
+			? (fs.existsSync("/dev/kvm") ? "kvm" : "tcg")
+			: "tcg";
+	}
+	if (target !== "x86_64") return "tcg";
+	try {
+		const list = spawnSync(qemuPath, ["-accel", "help"], {
+			encoding: "utf8",
+			timeout: 15_000,
+			windowsHide: true,
+		});
+		if (!/\bwhpx\b/i.test(`${list.stdout ?? ""}${list.stderr ?? ""}`)) return "tcg";
+		// A working WHPX install initializes and stays alive until killed; a
+		// broken one exits quickly with an error. `-S` pauses execution.
+		const probe = spawnSync(qemuPath, buildAccelProbeArgs("whpx"), {
+			encoding: "utf8",
+			timeout: 5_000,
+			windowsHide: true,
+		});
+		// timeout kill (status null / SIGTERM-ish) = initialized fine
+		return probe.status === null || probe.status === 0 ? "whpx" : "tcg";
+	} catch {
+		return "tcg";
+	}
+}
+
 export function resolveSandboxServerOptions(
   options: SandboxServerOptions = {},
   assets?: GuestAssets,
@@ -1117,25 +1157,65 @@ export function resolveSandboxServerOptions(
  *
  * This is the recommended way to get resolved options for production use.
  */
+/** Windows: the tcp listeners for the sandbox bridges, bound early so the
+ * ephemeral ports are known before the qemu args are rendered. */
+export type PreboundSandboxServers = {
+  virtio: net.Server;
+  virtioFs: net.Server;
+  virtioSsh: net.Server;
+  virtioIngress: net.Server;
+  net: net.Server | null;
+};
+
+async function prebindWindowsServers(
+  resolved: ResolvedSandboxServerOptions,
+): Promise<PreboundSandboxServers> {
+  const bind = async (endpoint: LocalEndpoint): Promise<net.Server> => {
+    const server = net.createServer();
+    await listenOnLocalEndpoint(server, endpoint);
+    return server;
+  };
+  return {
+    virtio: await bind(resolved.virtioSocketPath),
+    virtioFs: await bind(resolved.virtioFsSocketPath),
+    virtioSsh: await bind(resolved.virtioSshSocketPath),
+    virtioIngress: await bind(resolved.virtioIngressSocketPath),
+    net:
+      resolved.netSocketPath && resolved.netSocketPath.transport === "tcp"
+        ? await bind(resolved.netSocketPath)
+        : null,
+  };
+}
+
 export async function resolveSandboxServerOptionsAsync(
   options: SandboxServerOptions = {},
-): Promise<ResolvedSandboxServerOptions> {
+): Promise<{ options: ResolvedSandboxServerOptions; prebound: PreboundSandboxServers | null }> {
+  const withServers = async (
+    resolved: ResolvedSandboxServerOptions,
+  ): Promise<{ options: ResolvedSandboxServerOptions; prebound: PreboundSandboxServers | null }> => ({
+    options: resolved,
+    prebound:
+      process.platform === "win32" ? await prebindWindowsServers(resolved) : null,
+  });
+
   // Explicit object imagePath is already fully resolved.
   if (options.imagePath && typeof options.imagePath === "object") {
-    return resolveSandboxServerOptions(options);
+    return withServers(resolveSandboxServerOptions(options));
   }
 
   // String image selectors may require pulling from the builtin registry.
   if (typeof options.imagePath === "string") {
     const resolvedImage = await ensureImageSelector(options.imagePath);
-    return resolveSandboxServerOptions({
-      ...options,
-      imagePath: resolvedImage.assetDir,
-    });
+    return withServers(
+      resolveSandboxServerOptions({
+        ...options,
+        imagePath: resolvedImage.assetDir,
+      }),
+    );
   }
 
   const assets = await ensureGuestAssets();
-  return resolveSandboxServerOptions(options, assets);
+  return withServers(resolveSandboxServerOptions(options, assets));
 }
 
 export const __test = {

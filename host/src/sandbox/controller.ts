@@ -2,6 +2,9 @@ import { EventEmitter } from "node:events";
 import child_process from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import {
+  type LocalEndpoint,
+} from "../local-endpoint.ts";
 import net from "node:net";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -193,9 +196,34 @@ function executeQmpCommand(
   });
 }
 
+/** qemu chardev socket arg: unix path on posix, tcp loopback on windows. */
+function socketChardevArg(
+  id: string,
+  endpoint: LocalEndpoint,
+): string {
+  return endpoint.transport === "unix"
+    ? `socket,id=${id},path=${endpoint.path},server=off`
+    : `socket,id=${id},host=${endpoint.host},port=${endpoint.port},server=off`;
+}
+
+/** qemu `-netdev stream` arg: unix vs tcp loopback. */
+function netStreamNetdevArg(
+  id: string,
+  endpoint: LocalEndpoint,
+): string {
+  return endpoint.transport === "unix"
+    ? `stream,id=${id},server=off,addr.type=unix,addr.path=${endpoint.path}`
+    : `stream,id=${id},server=off,addr.type=inet,addr.host=${endpoint.host},addr.port=${endpoint.port}`;
+}
+
 function defaultQmpSocketPath(config: SandboxConfig) {
+  if (config.virtioSocketPath.transport !== "unix") {
+    // Windows: QMP (and the idle pause feature it powers) is disabled for now;
+    // the qemu-side ephemeral port would be undiscoverable host-side.
+    throw new Error("qmp is not supported with tcp endpoints yet");
+  }
   return path.join(
-    path.resolve(path.dirname(config.virtioSocketPath)),
+    path.resolve(path.dirname(config.virtioSocketPath.path)),
     `gondolin-qmp-${randomUUID().slice(0, 8)}.sock`,
   );
 }
@@ -225,30 +253,30 @@ export type SandboxConfig = {
   memory: string;
   /** vm cpu count */
   cpus: number;
-  /** virtio-serial control socket path */
-  virtioSocketPath: string;
-  /** virtiofs/vfs socket path */
-  virtioFsSocketPath: string;
-  /** virtio-serial ssh socket path */
-  virtioSshSocketPath: string;
+  /** virtio-serial control socket endpoint */
+  virtioSocketPath: LocalEndpoint;
+  /** virtiofs/vfs socket endpoint */
+  virtioFsSocketPath: LocalEndpoint;
+  /** virtio-serial ssh socket endpoint */
+  virtioSshSocketPath: LocalEndpoint;
 
-  /** virtio-serial ingress socket path */
-  virtioIngressSocketPath: string;
+  /** virtio-serial ingress socket endpoint */
+  virtioIngressSocketPath: LocalEndpoint;
   /** kernel cmdline append string */
   append: string;
   /** qemu machine type */
   machineType?: string;
-  /** qemu acceleration backend (e.g. kvm, hvf) */
+  /** qemu acceleration backend (e.g. kvm, hvf, whpx) */
   accel?: string;
   /** qemu cpu model */
   cpu?: string;
   /** guest console mode */
   console?: "stdio" | "none";
-  /** qemu net socket path */
-  netSocketPath?: string;
+  /** qemu net socket endpoint */
+  netSocketPath?: LocalEndpoint;
   /** guest mac address */
   netMac?: string;
-  /** qemu monitor socket path */
+  /** qemu monitor socket endpoint (posix: unix path) */
   qmpSocketPath?: string;
   /** qemu idle pause timeout in `ms` */
   qemuIdlePauseMs?: number;
@@ -659,23 +687,30 @@ function buildQemuArgs(config: SandboxConfig) {
   const serialDev = useMmio ? "virtio-serial-device" : "virtio-serial-pci";
   const netDev = useMmio ? "virtio-net-device" : "virtio-net-pci";
 
-  args.push("-object", "rng-random,filename=/dev/urandom,id=rng0");
+  // windows: rng-random needs a host device file (/dev/urandom) that Windows
+  // lacks; rng-builtin (getrandom/BCryptGenRandom) is cross-platform (QEMU 5+).
+  args.push(
+    "-object",
+    process.platform === "win32"
+      ? "rng-builtin,id=rng0"
+      : "rng-random,filename=/dev/urandom,id=rng0",
+  );
   args.push("-device", `${rngDev},rng=rng0`);
   args.push(
     "-chardev",
-    `socket,id=virtiocon0,path=${config.virtioSocketPath},server=off`,
+    socketChardevArg("virtiocon0", config.virtioSocketPath),
   );
   args.push(
     "-chardev",
-    `socket,id=virtiofs0,path=${config.virtioFsSocketPath},server=off`,
+    socketChardevArg("virtiofs0", config.virtioFsSocketPath),
   );
   args.push(
     "-chardev",
-    `socket,id=virtiossh0,path=${config.virtioSshSocketPath},server=off`,
+    socketChardevArg("virtiossh0", config.virtioSshSocketPath),
   );
   args.push(
     "-chardev",
-    `socket,id=virtioingress0,path=${config.virtioIngressSocketPath},server=off`,
+    socketChardevArg("virtioingress0", config.virtioIngressSocketPath),
   );
 
   args.push("-device", `${serialDev},id=virtio-serial0`);
@@ -699,7 +734,7 @@ function buildQemuArgs(config: SandboxConfig) {
   if (config.netSocketPath) {
     args.push(
       "-netdev",
-      `stream,id=net0,server=off,addr.type=unix,addr.path=${config.netSocketPath}`,
+      netStreamNetdevArg("net0", config.netSocketPath!),
     );
     const mac = config.netMac ?? "02:00:00:00:00:01";
     args.push("-device", `${netDev},netdev=net0,mac=${mac}`);
@@ -779,6 +814,12 @@ function selectCpu(targetArch: string, accel?: string) {
 
   if (process.platform === "darwin") {
     return accelName === "hvf" ? "host" : "max";
+  }
+
+  // Windows/WHPX: -cpu host is not supported; qemu64 is the reference config
+  // (see the native daemon's selectCpu).
+  if (process.platform === "win32") {
+    return accelName === "whpx" ? "qemu64" : "max";
   }
 
   return "max";

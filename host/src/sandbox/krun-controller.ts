@@ -1,3 +1,4 @@
+import { type LocalEndpoint } from "../local-endpoint.ts";
 import { EventEmitter } from "node:events";
 import child_process from "node:child_process";
 import type { ChildProcess } from "node:child_process";
@@ -80,20 +81,20 @@ export type KrunConfig = {
   /** vm cpu count */
   cpus: number;
   /** virtio-serial control socket path */
-  virtioSocketPath: string;
+  virtioSocketPath: LocalEndpoint;
   /** virtiofs/vfs socket path */
-  virtioFsSocketPath: string;
+  virtioFsSocketPath: LocalEndpoint;
   /** virtio-serial ssh socket path */
-  virtioSshSocketPath: string;
+  virtioSshSocketPath: LocalEndpoint;
   /** virtio-serial ingress socket path */
-  virtioIngressSocketPath: string;
+  virtioIngressSocketPath: LocalEndpoint;
 
   /** kernel cmdline append string */
   append: string;
   /** guest console mode */
   console?: "stdio" | "none";
   /** qemu net socket path */
-  netSocketPath?: string;
+  netSocketPath?: LocalEndpoint;
   /** guest mac address */
   netMac?: string;
   /** whether to restart the vm automatically on exit */
@@ -117,6 +118,14 @@ type KrunRunnerConfig = {
   netSocketPath?: string;
   netMac?: string;
 };
+
+/** krun runs on posix only: the endpoints are guaranteed unix sockets. */
+function asUnixPath(endpoint: LocalEndpoint, field: string): string {
+  if (endpoint.transport !== "unix") {
+    throw new Error(`${field}: the krun backend requires unix endpoints`);
+  }
+  return endpoint.path;
+}
 
 export class KrunController extends EventEmitter {
   private child: ChildProcess | null = null;
@@ -287,13 +296,15 @@ function buildRunnerConfig(config: KrunConfig): KrunRunnerConfig {
     rootDiskReadOnly: config.rootDiskReadOnly ?? false,
     memoryMiB: parseMemoryToMiB(config.memory),
     cpus: config.cpus,
-    virtioSocketPath: config.virtioSocketPath,
-    virtioFsSocketPath: config.virtioFsSocketPath,
-    virtioSshSocketPath: config.virtioSshSocketPath,
-    virtioIngressSocketPath: config.virtioIngressSocketPath,
+    virtioSocketPath: asUnixPath(config.virtioSocketPath, "virtioSocketPath"),
+    virtioFsSocketPath: asUnixPath(config.virtioFsSocketPath, "virtioFsSocketPath"),
+    virtioSshSocketPath: asUnixPath(config.virtioSshSocketPath, "virtioSshSocketPath"),
+    virtioIngressSocketPath: asUnixPath(config.virtioIngressSocketPath, "virtioIngressSocketPath"),
     append: config.append,
     console: config.console ?? "none",
-    netSocketPath: config.netSocketPath,
+    netSocketPath: config.netSocketPath
+      ? asUnixPath(config.netSocketPath, "netSocketPath")
+      : undefined,
     netMac: config.netMac,
   };
 }

@@ -6,6 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+/** the --sock suite drives session sockets over unix paths — posix only. */
+const testSock = (
+  name: string,
+  fn: Parameters<typeof test>[2] extends never ? never : () => void | Promise<void>,
+) =>
+  test(name, { skip: process.platform === "win32" ? "requires unix session sockets" : undefined }, fn);
+
+
+
 import {
   encodeOutputFrame,
   type ClientMessage,
@@ -13,6 +22,24 @@ import {
 } from "../src/sandbox/control-protocol.ts";
 
 const hostDir = path.join(import.meta.dirname, "..");
+const endpoints = new Map<string, string>();
+
+async function listenSession(
+  server: net.Server,
+  socketPath: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    if (process.platform === "win32") server.listen(0, "127.0.0.1", resolve);
+    else server.listen(socketPath, resolve);
+  });
+  if (process.platform === "win32") {
+    endpoints.set(
+      socketPath,
+      `tcp://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+    );
+  }
+}
 
 function runCli(args: string[]): Promise<{
   status: number | null;
@@ -20,11 +47,15 @@ function runCli(args: string[]): Promise<{
   stderr: string;
 }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["bin/gondolin.ts", ...args], {
-      cwd: hostDir,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      process.execPath,
+      ["bin/gondolin.ts", ...args.map((arg) => endpoints.get(arg) ?? arg)],
+      {
+        cwd: hostDir,
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
@@ -88,7 +119,7 @@ test("cli exec help describes a session IPC socket", async () => {
   assert.doesNotMatch(result.stdout, /via the virtio socket/i);
 });
 
-test("cli exec --sock rejects unknown session ids", async () => {
+testSock("cli exec --sock rejects unknown session ids", async () => {
   const result = await runCli([
     "exec",
     "--sock",
@@ -100,20 +131,30 @@ test("cli exec --sock rejects unknown session ids", async () => {
   assert.match(result.stderr, /session not found or not running/);
 });
 
-test("cli exec --sock reports connect failures", async () => {
+testSock("cli exec --sock reports connect failures", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "missing.sock");
+  if (process.platform === "win32") {
+    const server = net.createServer();
+    await listenSession(server, socketPath);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
   try {
     const result = await runCli(["exec", "--sock", socketPath, "--", "true"]);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.match(result.stderr, /socket error: connect ENOENT/);
+    assert.match(
+      result.stderr,
+      process.platform === "win32"
+        ? /socket error: connect ECONNREFUSED/
+        : /socket error: connect ENOENT/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("cli exec --sock fails when the session closes during an exec", async () => {
+testSock("cli exec --sock fails when the session closes during an exec", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const server = net.createServer((socket) => {
@@ -122,7 +163,7 @@ test("cli exec --sock fails when the session closes during an exec", async () =>
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli(["exec", "--sock", socketPath, "--", "true"]);
     assert.equal(result.status, 1);
@@ -133,7 +174,7 @@ test("cli exec --sock fails when the session closes during an exec", async () =>
   }
 });
 
-test("cli exec --sock replenishes credits for large stdout and stderr", async () => {
+testSock("cli exec --sock replenishes credits for large stdout and stderr", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const stdoutOutput = Buffer.alloc(1280 * 1024, "x");
@@ -249,7 +290,7 @@ test("cli exec --sock replenishes credits for large stdout and stderr", async ()
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli([
       "exec",
@@ -267,7 +308,7 @@ test("cli exec --sock replenishes credits for large stdout and stderr", async ()
   }
 });
 
-test("cli exec --sock ignores buffered output after its response", async () => {
+testSock("cli exec --sock ignores buffered output after its response", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const server = net.createServer((socket) => {
@@ -295,7 +336,7 @@ test("cli exec --sock ignores buffered output after its response", async () => {
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli(["exec", "--sock", socketPath, "--", "true"]);
     assert.equal(result.status, 0);
@@ -307,7 +348,7 @@ test("cli exec --sock ignores buffered output after its response", async () => {
   }
 });
 
-test("cli exec --sock ignores stale errors from a previous command", async () => {
+testSock("cli exec --sock ignores stale errors from a previous command", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const server = net.createServer((socket) => {
@@ -332,7 +373,7 @@ test("cli exec --sock ignores stale errors from a previous command", async () =>
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli([
       "exec",
@@ -351,7 +392,7 @@ test("cli exec --sock ignores stale errors from a previous command", async () =>
   }
 });
 
-test("cli exec --sock ignores stale frames from a previous command", async () => {
+testSock("cli exec --sock ignores stale frames from a previous command", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const server = net.createServer((socket) => {
@@ -399,7 +440,7 @@ test("cli exec --sock ignores stale frames from a previous command", async () =>
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli([
       "exec",
@@ -419,7 +460,7 @@ test("cli exec --sock ignores stale frames from a previous command", async () =>
   }
 });
 
-test("cli exec --sock runs commands sequentially and preserves the first failure", async () => {
+testSock("cli exec --sock runs commands sequentially and preserves the first failure", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "session.sock");
   const received: Array<{ id: number; cmd: string }> = [];
@@ -441,7 +482,7 @@ test("cli exec --sock runs commands sequentially and preserves the first failure
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await listenSession(server, socketPath);
   try {
     const result = await runCli([
       "exec",

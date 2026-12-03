@@ -4,6 +4,12 @@ import path from "node:path";
 import { Duplex } from "node:stream";
 
 import {
+  type LocalEndpoint,
+  type LocalEndpointInput,
+  listenOnLocalEndpoint,
+  normalizeLocalEndpoint,
+} from "../local-endpoint.ts";
+import {
   FrameReader,
   type IncomingMessage,
   decodeMessage,
@@ -22,22 +28,47 @@ export class VirtioBridge {
   private waitingDrain = false;
   private allowReconnect = true;
   private closed = false;
-  private readonly socketPath: string;
+  private endpoint: LocalEndpoint;
   private readonly maxPendingBytes: number;
 
-  constructor(socketPath: string, maxPendingBytes: number = 8 * 1024 * 1024) {
-    this.socketPath = socketPath;
+  constructor(
+    endpoint: LocalEndpointInput,
+    maxPendingBytes: number = 8 * 1024 * 1024,
+    preboundServer?: net.Server,
+  ) {
+    this.endpoint = normalizeLocalEndpoint(endpoint, "virtioBridge.endpoint");
     this.maxPendingBytes = maxPendingBytes;
+    if (preboundServer) this.adoptPreboundServer(preboundServer);
+  }
+
+  /** windows: adopt a pre-bound tcp listener (port already resolved). */
+  private adoptPreboundServer(server: net.Server): void {
+    this.server = server;
+    this.server.removeAllListeners("connection");
+    this.server.on("connection", (socket) => this.attachSocket(socket));
+  }
+
+  /** The endpoint as bound — for tcp ephemeral ports this is resolved after
+   * the listen; call connect() (and await connectAsync()) before reading. */
+  get resolvedEndpoint(): LocalEndpoint {
+    return this.endpoint;
   }
 
   connect() {
     if (this.closed) return;
     if (this.server) return;
-    this.allowReconnect = true;
-    if (!fs.existsSync(path.dirname(this.socketPath))) {
-      fs.mkdirSync(path.dirname(this.socketPath), { recursive: true });
+    void this.connectAsync().catch((err) => {
+      this.onError?.(err as Error);
+    });
+  }
+
+  async connectAsync(): Promise<void> {
+    if (this.closed) return;
+    if (this.server) {
+      await listenOnLocalEndpoint(this.server, this.endpoint).catch(() => { /* already listening */ });
+      return;
     }
-    fs.rmSync(this.socketPath, { force: true });
+    this.allowReconnect = true;
 
     const server = net.createServer((socket) => {
       this.attachSocket(socket);
@@ -54,7 +85,7 @@ export class VirtioBridge {
       this.scheduleReconnect();
     });
 
-    server.listen(this.socketPath);
+    await listenOnLocalEndpoint(server, this.endpoint);
   }
 
   async disconnect(): Promise<void> {

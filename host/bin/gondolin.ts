@@ -1570,7 +1570,7 @@ async function resolveExecSocketPath(value: string): Promise<string> {
   if (!session?.alive) {
     throw new Error(`session not found or not running: ${value}`);
   }
-  return session.socketPath;
+  return session.socketPath as string;
 }
 
 async function runExec(argv: string[] = process.argv.slice(2)) {

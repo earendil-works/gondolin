@@ -2,6 +2,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createDefaultLocalEndpoint } from "../local-endpoint.ts";
+import { type PreboundSandboxServers } from "../sandbox/server-options.ts";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { Duplex, Readable } from "node:stream";
@@ -340,11 +342,11 @@ export class VM {
     }
 
     // Resolve options with asset fetching
-    const resolvedSandboxOptions =
+    const { options: resolvedSandboxOptions, prebound } =
       await resolveSandboxServerOptionsAsync(sandboxOptions);
 
     // Create VM with pre-resolved options
-    return new VM(options, resolvedSandboxOptions);
+    return new VM(options, resolvedSandboxOptions, prebound ?? undefined);
   }
 
   /**
@@ -358,8 +360,10 @@ export class VM {
    * @param resolvedSandboxOptions Optional pre-resolved sandbox options (from VM.create())
    */
   constructor(
-    options: VMOptions = {},
+    options: VMOptions = {}
+,
     resolvedSandboxOptions?: ResolvedSandboxServerOptions,
+    preboundServers?: PreboundSandboxServers,
   ) {
     this.id = randomUUID();
     this.baseOptionsForClone = { ...options };
@@ -554,6 +558,7 @@ export class VM {
       qemuRootDiskVolatileMode: this.rootDisk?.snapshot
         ? "snapshot"
         : undefined,
+      preboundServers,
     });
     this.fs = new VmFsController({
       start: () => this.start(),
@@ -588,6 +593,20 @@ export class VM {
       this.server.on("debug", this.debugListener);
     }
   }
+
+	/** backend summary for CLI diagnostics (windows tcg warning) */
+	getBackendInfo(): { vmm: string; accel?: string; qemuPath: string } {
+		const server = this.server as unknown as {
+			getQemuPath(): string;
+			options: { vmm?: string; accel?: string };
+		};
+		return {
+			vmm: server?.options?.vmm ?? "qemu",
+			accel: server?.options?.accel,
+			qemuPath: server?.getQemuPath?.() ?? "",
+		};
+	}
+
 
   /**
    * Start the VM.
@@ -1316,7 +1335,7 @@ fi
     let sessionIpc: SessionIpcServer | null = null;
     try {
       sessionIpc = new SessionIpcServer(
-        socketPath,
+        socketPath ?? createDefaultLocalEndpoint("gondolin-session"),
         (onMessage, onClose) => {
           const server = this.server;
           if (!server) {

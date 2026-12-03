@@ -1,3 +1,4 @@
+import { type LocalEndpoint } from "../local-endpoint.ts";
 import { EventEmitter } from "node:events";
 import { stripTrailingNewline } from "../debug.ts";
 import net from "node:net";
@@ -276,8 +277,10 @@ export type {
 export type { TcpOptions } from "./tcp.ts";
 
 export type QemuNetworkOptions = {
-  /** unix socket path for the qemu net backend */
-  socketPath: string;
+  /** socket endpoint for the qemu net backend (posix: unix; windows: tcp) */
+  socketPath: LocalEndpoint;
+  /** windows: the pre-bound tcp listener (port resolved) */
+  preboundServer?: net.Server;
   /** gateway ipv4 address */
   gatewayIP?: string;
   /** guest ipv4 address */
@@ -540,14 +543,27 @@ export class QemuNetworkBackend extends EventEmitter {
   start() {
     if (this.server) return;
 
-    if (!fs.existsSync(path.dirname(this.options.socketPath))) {
-      fs.mkdirSync(path.dirname(this.options.socketPath), { recursive: true });
+    if (this.options.preboundServer) {
+      // windows: the tcp listener is pre-bound with the port resolved
+      this.server = this.options.preboundServer;
+      this.server.removeAllListeners("connection");
+      this.server.on("connection", (socket) => this.attachSocket(socket));
+      this.server.on("error", (err) => this.emit("error", err));
+      return;
     }
-    fs.rmSync(this.options.socketPath, { force: true });
+
+    const ep = this.options.socketPath;
+    if (ep.transport !== "unix") {
+      throw new Error("the net backend requires a unix endpoint on posix");
+    }
+    if (!fs.existsSync(path.dirname(ep.path))) {
+      fs.mkdirSync(path.dirname(ep.path), { recursive: true });
+    }
+    fs.rmSync(ep.path, { force: true });
 
     this.server = net.createServer((socket) => this.attachSocket(socket));
     this.server.on("error", (err) => this.emit("error", err));
-    this.server.listen(this.options.socketPath);
+    this.server.listen(ep.path);
   }
 
   async close(): Promise<void> {

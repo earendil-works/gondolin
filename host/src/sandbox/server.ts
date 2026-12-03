@@ -24,6 +24,7 @@ import {
   type DebugFlag,
 } from "../debug.ts";
 import {
+  type PreboundSandboxServers,
   type ResolvedSandboxServerOptions,
   type SandboxServerOptions,
   resolveSandboxServerOptions,
@@ -115,6 +116,8 @@ type SandboxControllerLike = {
 type SandboxServerInternalOptions = {
   /** qemu root disk volatility mode */
   qemuRootDiskVolatileMode?: "snapshot";
+  /** windows: the pre-bound tcp bridge listeners (ports resolved) */
+  preboundServers?: PreboundSandboxServers | null;
 };
 
 // biome-ignore lint/suspicious/noUnsafeDeclarationMerging: methods are installed by installSandboxServerOps
@@ -343,8 +346,12 @@ export class SandboxServer extends EventEmitter {
   static async create(
     options: SandboxServerOptions = {},
   ): Promise<SandboxServer> {
-    const resolvedOptions = await resolveSandboxServerOptionsAsync(options);
-    return new SandboxServer(resolvedOptions);
+    const { options: resolvedOptions, prebound } =
+      await resolveSandboxServerOptionsAsync(options);
+    return new SandboxServer(resolvedOptions, {
+      qemuRootDiskVolatileMode: undefined,
+      preboundServers: prebound ?? undefined,
+    });
   }
 
   /**
@@ -477,22 +484,29 @@ export class SandboxServer extends EventEmitter {
     this.bridge = new VirtioBridge(
       this.options.virtioSocketPath,
       maxPendingBytes,
+      this.internalOptions.preboundServers?.virtio,
     );
     this.bridge.onWritable = () => {
       this.scheduleExecWindowFlush();
       this.scheduleExecIoFlush();
       this.flushBridgeWritableWaiters();
     };
-    this.fsBridge = new VirtioBridge(this.options.virtioFsSocketPath);
+    this.fsBridge = new VirtioBridge(
+      this.options.virtioFsSocketPath,
+      8 * 1024 * 1024,
+      this.internalOptions.preboundServers?.virtioFs,
+    );
     // SSH/tcp-forward stream can be long-lived and high-throughput; allow a larger queue.
     this.sshBridge = new VirtioBridge(
       this.options.virtioSshSocketPath,
       Math.max(maxPendingBytes, 64 * 1024 * 1024),
+      this.internalOptions.preboundServers?.virtioSsh,
     );
     // Ingress proxy streams can also be long-lived and high-throughput.
     this.ingressBridge = new VirtioBridge(
       this.options.virtioIngressSocketPath,
       Math.max(maxPendingBytes, 64 * 1024 * 1024),
+      this.internalOptions.preboundServers?.virtioIngress,
     );
     this.fsService = this.vfsProvider
       ? new FsRpcService(this.vfsProvider, {
@@ -508,6 +522,7 @@ export class SandboxServer extends EventEmitter {
     this.network = this.options.netEnabled
       ? new QemuNetworkBackend({
           socketPath: this.options.netSocketPath,
+          preboundServer: this.internalOptions.preboundServers?.net ?? undefined,
           vmMac: mac,
           debug: this.hasDebug("net"),
           fetch: this.options.fetch,

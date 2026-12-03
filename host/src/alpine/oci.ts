@@ -655,12 +655,28 @@ function containsControlCharacter(value: string): boolean {
 }
 
 function extractTarFile(tarPath: string, destDir: string): void {
-  try {
-    execFileSync("tar", ["-xf", tarPath, "-C", destDir], {
+  // windows patch: GNU tar parses `C:\...` as host:file; retry with
+  // --force-local on the specific symptom (bsdtar lacks the flag).
+  const runTar = (args: string[]): void => {
+    execFileSync("tar", args, {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
     });
-    return;
+  };
+  try {
+    try {
+      runTar(["-xf", tarPath, "-C", destDir]);
+      return;
+    } catch (err) {
+      const e0 = err as { code?: unknown; status?: unknown; stdout?: unknown; stderr?: unknown };
+      if (process.platform === "win32" && /cannot connect to .+ resolve failed/i.test(
+        `${e0.stdout ?? ""}${e0.stderr ?? ""}`,
+      )) {
+        runTar(["--force-local", "-xf", tarPath, "-C", destDir]);
+        return;
+      }
+      throw err;
+    }
   } catch (err) {
     const e = err as {
       code?: unknown;
