@@ -861,17 +861,17 @@ type ResolveSandboxServerOptionsDeps = {
 /** Windows accel selection: WHPX when the qemu binary lists it AND a real
  * (paused, q35) probe initializes — otherwise tcg. Mirrors the reference
  * implementation in the native daemon (gondolind qemu.rs). */
-function selectAccel(targetArch: string, qemuPath: string): string {
+function selectWindowsAccel(
+	targetArch: string,
+	qemuPath: string,
+): string | undefined {
+	// posix accelerators keep the controller's selectAccel behavior — this
+	// helper exists only for the Windows WHPX probe (which needs the qemuPath).
+	if (process.platform !== "win32") return undefined;
 	const hostArch = normalizeArchitecture(getHostNodeArchCached());
 	// the guest manifest names arches daemon-style ("x64"); normalize both.
 	const target = normalizeArchitecture(targetArch) ?? targetArch;
 	if (!hostArch || target !== hostArch) return "tcg";
-	if (process.platform !== "win32") {
-		// posix accelerators are selected by the sandbox controller.
-		return target === "x86_64" && process.platform === "linux"
-			? (fs.existsSync("/dev/kvm") ? "kvm" : "tcg")
-			: "tcg";
-	}
 	if (target !== "x86_64") return "tcg";
 	try {
 		const list = spawnSync(qemuPath, ["-accel", "help"], {
@@ -1085,7 +1085,7 @@ export function resolveSandboxServerOptions(
     guestFromManifest?.arch ?? detectQemuArch(qemuPath) ?? hostArchNormalized;
   const resolvedAccel =
     vmm === "qemu" && resolvedQemuTargetArch
-      ? (options.accel ?? selectAccel(resolvedQemuTargetArch, qemuPath))
+      ? (options.accel ?? selectWindowsAccel(resolvedQemuTargetArch, qemuPath))
       : options.accel;
 
   return {
