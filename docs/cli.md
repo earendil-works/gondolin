@@ -53,7 +53,7 @@ attach to them. (All `~/.cache/gondolin` paths move to
 For the environment variables the CLI reads, see
 [Environment Variables](./environment.md).
 
-## Common Options (VFS + Network)
+## Common Options: VFS and Network
 
 Both `gondolin bash` and `gondolin exec` (VM mode) support the same set of
 options for selecting the VM, configuring filesystem mounts and mediated
@@ -299,7 +299,7 @@ gondolin bash [options] [-- COMMAND [ARGS...]]
 
 If `-- COMMAND` is provided, the given command is run instead of the default
 shell. `Ctrl-]` detaches and force-closes the session locally (exit code
-`130`). Besides the [common options](#common-options-vfs-network):
+`130`). Besides the [common options](#common-options-vfs-and-network):
 
 #### Bash-specific Options
 
@@ -353,7 +353,7 @@ Run one or more commands and exit.
 
 Without `--sock`, `gondolin exec` creates a VM, runs the command(s), prints
 stdout/stderr, and exits with the command's exit code. It takes the
-[common options](#common-options-vfs-network):
+[common options](#common-options-vfs-and-network):
 
 ```bash
 gondolin exec [options] -- COMMAND [ARGS...]
