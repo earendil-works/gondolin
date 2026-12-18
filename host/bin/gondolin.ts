@@ -318,6 +318,12 @@ function bashUsage() {
     "                                  If =VALUE is omitted, reads from $NAME",
   );
   console.log(
+    "  --secret-marker-env NAME        Guest env var with the secret marker ($NAME.foo = secret FOO;",
+  );
+  console.log(
+    "                                  default: GONDOLIN_SECRET, empty = not exposed)",
+  );
+  console.log(
     "  --dns MODE                      DNS mode: synthetic|trusted|open (default: synthetic)",
   );
   console.log(
@@ -471,6 +477,12 @@ function execUsage() {
     "                                  Add secret with explicit hosts or discover suggestions",
   );
   console.log(
+    "  --secret-marker-env NAME        Guest env var with the secret marker ($NAME.foo = secret FOO;",
+  );
+  console.log(
+    "                                  default: GONDOLIN_SECRET, empty = not exposed)",
+  );
+  console.log(
     "  --dns MODE                      DNS mode: synthetic|trusted|open (default: synthetic)",
   );
   console.log(
@@ -533,6 +545,9 @@ type CommonOptions = {
   memoryMounts: string[];
   allowedHosts: string[];
   secrets: SecretSpec[];
+
+  /** guest env var exposing the shared secret marker (empty = not exposed) */
+  secretMarkerEnv?: string;
 
   /** tier-2 hook policy file (`createDjsHooks`) */
   hooksScript?: string;
@@ -1035,6 +1050,9 @@ function buildVmOptions(common: CommonOptions) {
       allowedHosts:
         common.allowedHosts.length > 0 ? common.allowedHosts : undefined,
       secrets,
+      ...(common.secretMarkerEnv !== undefined
+        ? { secretMarkerEnv: common.secretMarkerEnv || null }
+        : {}),
       ...djsHooks,
     });
     httpHooks = result.httpHooks;
@@ -1277,6 +1295,14 @@ function parseExecArgs(argv: string[]): ExecArgs {
         const spec = optionArgs[++i];
         if (!spec) fail("--host-secret requires an argument");
         args.common.secrets.push(parseHostSecret(spec));
+        return i;
+      }
+      case "--secret-marker-env": {
+        const name = optionArgs[++i];
+        if (name === undefined) {
+          fail("--secret-marker-env requires an argument");
+        }
+        args.common.secretMarkerEnv = name;
         return i;
       }
       case "--dns": {
@@ -1856,6 +1882,15 @@ function parseBashArgs(argv: string[]): BashArgs {
           process.exit(1);
         }
         args.secrets.push(parseHostSecret(spec));
+        break;
+      }
+      case "--secret-marker-env": {
+        const name = argv[++i];
+        if (name === undefined) {
+          console.error("--secret-marker-env requires an argument");
+          process.exit(1);
+        }
+        args.secretMarkerEnv = name;
         break;
       }
       case "--dns": {

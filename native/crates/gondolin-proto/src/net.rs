@@ -93,6 +93,8 @@ gondolin_wire::wire_struct! {
         pub placeholder_mode: PlaceholderMode = HttpRules::default().placeholder_mode,
         /// random marker of `shared` mode placeholders (`<marker>.<identifier>`)
         pub marker: Option<String>,
+        /// guest env var exposing `marker` (`GONDOLIN_SECRET`), named in error messages
+        pub marker_env: Option<String>,
     }
 }
 
@@ -106,6 +108,7 @@ impl Default for HttpRules {
             replace_secrets_in_query: false,
             placeholder_mode: PlaceholderMode::Shared,
             marker: None,
+            marker_env: None,
         }
     }
 }

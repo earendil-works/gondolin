@@ -228,6 +228,28 @@ test("network: http request with secret substitution", vmTest, async () => {
       r.stdout,
       new RegExp(`^GET /hello auth=Bearer ${secret} len=0`),
     );
+
+    // the shared marker addresses secrets by name
+    const viaMarker = await sh(
+      vm,
+      `curl -sS ${connectTo(ups.http)} -H "Authorization: Bearer $GONDOLIN_SECRET.api_token" http://localhost:${ups.http}/hello`,
+    );
+    assert.equal(viaMarker.exitCode, 0, viaMarker.stderr);
+    assert.match(
+      viaMarker.stdout,
+      new RegExp(`^GET /hello auth=Bearer ${secret} len=0`),
+    );
+
+    // unknown names are rejected with an explanation instead of being sent
+    const unknown = await sh(
+      vm,
+      `curl -sS ${connectTo(ups.http)} -H "Authorization: Bearer $GONDOLIN_SECRET.github_token" http://localhost:${ups.http}/hello`,
+    );
+    assert.equal(unknown.exitCode, 0, unknown.stderr);
+    assert.equal(
+      unknown.stdout,
+      '403 Forbidden: request to localhost not sent: unknown secret name "github_token" after the $GONDOLIN_SECRET placeholder; available names: api_token. The credential is not available to this sandbox: ask for it to be added as a host secret named GITHUB_TOKEN instead of working around it\n',
+    );
   });
 });
 

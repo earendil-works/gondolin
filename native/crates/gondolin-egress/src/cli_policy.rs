@@ -82,6 +82,8 @@ pub struct NetFlags {
     pub allow_hosts: Vec<String> = Default::default(),
     /// `--host-secret`
     pub secrets: Vec<SecretFlag> = Default::default(),
+    /// `--secret-marker-env` (absent: `GONDOLIN_SECRET`, empty: not exposed)
+    pub secret_marker_env: Option<String> = Default::default(),
     /// `--disable-websockets`
     pub disable_websockets: bool = Default::default(),
     pub dns: Option<DnsFlags> = Default::default(),
@@ -109,9 +111,14 @@ pub struct CompileCtx {
 pub struct CompiledNet {
     /// `configure.net` (`mode: "native"`)
     pub net: Value,
-    /// guest environment: secret name → placeholder
+    /// guest environment: secret name → placeholder, plus the marker env
     pub guest_env: BTreeMap<String, String>,
+    /// `(env var name, marker)` exposing the shared secret marker
+    pub secret_marker_env: Option<(String, String)>,
 }
+
+/// Default guest env var exposing the shared secret marker (`DEFAULT_SECRET_MARKER_ENV`)
+pub const DEFAULT_SECRET_MARKER_ENV: &str = "GONDOLIN_SECRET";
 
 fn err(message: impl Into<String>) -> String {
     message.into()
@@ -139,8 +146,9 @@ pub fn compile_cli_net(flags: &NetFlags, ctx: &CompileCtx) -> Result<CompiledNet
 
     // --- buildVmOptions: --allow-host / --host-secret → createHttpHooks
     let mut guest_env = BTreeMap::new();
+    let mut secret_marker_env = None;
     let rules = if !flags.allow_hosts.is_empty() || !flags.secrets.is_empty() {
-        Some(http_rules(flags, &mut guest_env)?)
+        Some(http_rules(flags, &mut guest_env, &mut secret_marker_env)?)
     } else {
         None
     };
@@ -274,11 +282,25 @@ pub fn compile_cli_net(flags: &NetFlags, ctx: &CompileCtx) -> Result<CompiledNet
     net.insert("use_system_roots", value!(true));
     net.insert("use_webpki_roots", value!(true));
 
-    Ok(CompiledNet { net, guest_env })
+    Ok(CompiledNet { net, guest_env, secret_marker_env })
 }
 
 /// `createHttpHooks({ allowedHosts, secrets })` in its `rules()` form.
-fn http_rules(flags: &NetFlags, env: &mut BTreeMap<String, String>) -> Result<Value, String> {
+fn http_rules(
+    flags: &NetFlags,
+    env: &mut BTreeMap<String, String>,
+    marker_env: &mut Option<(String, String)>,
+) -> Result<Value, String> {
+    let marker_env_name = match flags.secret_marker_env.as_deref() {
+        None => Some(DEFAULT_SECRET_MARKER_ENV),
+        Some("") => None,
+        Some(name) => Some(name),
+    };
+    if let Some(name) = marker_env_name
+        && !valid_env_name(name)
+    {
+        return Err(format!("invalid secret marker env name: {name}"));
+    }
     let marker = random_hex(24);
     // secrets keyed by name (a JS object): first position, last value
     let mut secrets: Vec<SecretFlag> = Vec::new();
@@ -298,6 +320,15 @@ fn http_rules(flags: &NetFlags, env: &mut BTreeMap<String, String>) -> Result<Va
             ));
         }
         entries.push((identifier, secret));
+    }
+    if let Some(name) = marker_env_name
+        && !entries.is_empty()
+    {
+        if entries.iter().any(|(_, s)| s.name == name) {
+            return Err(format!("secret marker env {name} collides with secret {name}"));
+        }
+        env.insert(name.to_string(), marker.clone());
+        *marker_env = Some((name.to_string(), marker.clone()));
     }
     let rules_secrets: Vec<Value> = entries
         .iter()
@@ -322,7 +353,7 @@ fn http_rules(flags: &NetFlags, env: &mut BTreeMap<String, String>) -> Result<Va
     };
     let allowed =
         if configured.iter().any(|h| h == "*") { vec!["*".to_string()] } else { configured };
-    Ok(value!({
+    let mut rules = value!({
         "allowed_hosts": allowed,
         "allowed_internal_hosts": [],
         "block_internal_ranges": true,
@@ -330,7 +361,11 @@ fn http_rules(flags: &NetFlags, env: &mut BTreeMap<String, String>) -> Result<Va
         "replace_secrets_in_query": false,
         "placeholder_mode": "shared",
         "marker": marker,
-    }))
+    });
+    if let Some((name, _)) = marker_env.as_ref() {
+        rules.insert("marker_env", value!(name));
+    }
+    Ok(rules)
 }
 
 /// `makeSecretIdentifier`: lowercase, runs of `[^a-z0-9_-]` become `_`.
@@ -351,6 +386,13 @@ fn secret_identifier(name: &str) -> Result<String, String> {
         return Err(format!("invalid secret identifier for {name}"));
     }
     Ok(out)
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn random_hex(bytes: usize) -> String {

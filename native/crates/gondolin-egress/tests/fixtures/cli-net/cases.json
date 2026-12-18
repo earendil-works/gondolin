@@ -140,7 +140,8 @@
           ],
           "replace_secrets_in_query": false,
           "placeholder_mode": "shared",
-          "marker": "<MARKER>"
+          "marker": "<MARKER>",
+          "marker_env": "GONDOLIN_SECRET"
         },
         "allow_websockets": true
       },
@@ -166,7 +167,8 @@
     },
     "guest_env": {
       "API_KEY": "<MARKER>.api_key",
-      "other token": "<MARKER>.other_token"
+      "other token": "<MARKER>.other_token",
+      "GONDOLIN_SECRET": "<MARKER>"
     }
   },
   {
@@ -203,7 +205,8 @@
           ],
           "replace_secrets_in_query": false,
           "placeholder_mode": "shared",
-          "marker": "<MARKER>"
+          "marker": "<MARKER>",
+          "marker_env": "GONDOLIN_SECRET"
         },
         "allow_websockets": true
       },
@@ -228,7 +231,8 @@
       }
     },
     "guest_env": {
-      "TOKEN": "<MARKER>.token"
+      "TOKEN": "<MARKER>.token",
+      "GONDOLIN_SECRET": "<MARKER>"
     }
   },
   {
@@ -276,6 +280,163 @@
           ],
           "replace_secrets_in_query": false,
           "placeholder_mode": "shared",
+          "marker": "<MARKER>",
+          "marker_env": "GONDOLIN_SECRET"
+        },
+        "allow_websockets": true
+      },
+      "hooks": {
+        "is_request_allowed": false,
+        "is_ip_allowed": false
+      },
+      "limits": {
+        "max_request_body_bytes": 67108864,
+        "max_response_body_bytes": 67108864
+      },
+      "mitm": {
+        "cert_pem": "<CERT>",
+        "key_pem": "<KEY>"
+      },
+      "stack": {
+        "guest_mac": "02:00:00:00:00:01",
+        "dns": {
+          "mode": "synthetic",
+          "synthetic_host_mapping": "single"
+        }
+      }
+    },
+    "guest_env": {
+      "TOKEN": "<MARKER>.token",
+      "GONDOLIN_SECRET": "<MARKER>"
+    }
+  },
+  {
+    "name": "secret-identifier-collision",
+    "flags": {
+      "secrets": [
+        {
+          "name": "FOO BAR",
+          "hosts": [],
+          "value": "a"
+        },
+        {
+          "name": "foo_bar",
+          "hosts": [],
+          "value": "b"
+        }
+      ]
+    },
+    "ctx": {},
+    "error": "secret identifier for foo_bar collides with secret identifier for FOO BAR"
+  },
+  {
+    "name": "secret-marker-env-renamed",
+    "flags": {
+      "secrets": [
+        {
+          "name": "TOKEN",
+          "hosts": [
+            "a.example"
+          ],
+          "value": "x"
+        }
+      ],
+      "secret_marker_env": "SECRETS"
+    },
+    "ctx": {},
+    "net": {
+      "mode": "native",
+      "policy": {
+        "rules": {
+          "allowed_hosts": [
+            "*"
+          ],
+          "allowed_internal_hosts": [],
+          "block_internal_ranges": true,
+          "secrets": [
+            {
+              "name": "TOKEN",
+              "identifier": "token",
+              "placeholder": "<MARKER>.token",
+              "value": "x",
+              "revoked_values": [],
+              "hosts": [
+                "a.example"
+              ],
+              "deleted": false
+            }
+          ],
+          "replace_secrets_in_query": false,
+          "placeholder_mode": "shared",
+          "marker": "<MARKER>",
+          "marker_env": "SECRETS"
+        },
+        "allow_websockets": true
+      },
+      "hooks": {
+        "is_request_allowed": false,
+        "is_ip_allowed": false
+      },
+      "limits": {
+        "max_request_body_bytes": 67108864,
+        "max_response_body_bytes": 67108864
+      },
+      "mitm": {
+        "cert_pem": "<CERT>",
+        "key_pem": "<KEY>"
+      },
+      "stack": {
+        "guest_mac": "02:00:00:00:00:01",
+        "dns": {
+          "mode": "synthetic",
+          "synthetic_host_mapping": "single"
+        }
+      }
+    },
+    "guest_env": {
+      "TOKEN": "<MARKER>.token",
+      "SECRETS": "<MARKER>"
+    }
+  },
+  {
+    "name": "secret-marker-env-hidden",
+    "flags": {
+      "secrets": [
+        {
+          "name": "TOKEN",
+          "hosts": [
+            "a.example"
+          ],
+          "value": "x"
+        }
+      ],
+      "secret_marker_env": ""
+    },
+    "ctx": {},
+    "net": {
+      "mode": "native",
+      "policy": {
+        "rules": {
+          "allowed_hosts": [
+            "*"
+          ],
+          "allowed_internal_hosts": [],
+          "block_internal_ranges": true,
+          "secrets": [
+            {
+              "name": "TOKEN",
+              "identifier": "token",
+              "placeholder": "<MARKER>.token",
+              "value": "x",
+              "revoked_values": [],
+              "hosts": [
+                "a.example"
+              ],
+              "deleted": false
+            }
+          ],
+          "replace_secrets_in_query": false,
+          "placeholder_mode": "shared",
           "marker": "<MARKER>"
         },
         "allow_websockets": true
@@ -305,23 +466,37 @@
     }
   },
   {
-    "name": "secret-identifier-collision",
+    "name": "secret-marker-env-invalid",
     "flags": {
       "secrets": [
         {
-          "name": "FOO BAR",
-          "hosts": [],
-          "value": "a"
-        },
+          "name": "TOKEN",
+          "hosts": [
+            "a.example"
+          ],
+          "value": "x"
+        }
+      ],
+      "secret_marker_env": "1-BAD"
+    },
+    "ctx": {},
+    "error": "invalid secret marker env name: 1-BAD"
+  },
+  {
+    "name": "secret-marker-env-collision",
+    "flags": {
+      "secrets": [
         {
-          "name": "foo_bar",
-          "hosts": [],
-          "value": "b"
+          "name": "GONDOLIN_SECRET",
+          "hosts": [
+            "a.example"
+          ],
+          "value": "x"
         }
       ]
     },
     "ctx": {},
-    "error": "secret identifier for foo_bar collides with secret identifier for FOO BAR"
+    "error": "secret marker env GONDOLIN_SECRET collides with secret GONDOLIN_SECRET"
   },
   {
     "name": "disable-websockets",

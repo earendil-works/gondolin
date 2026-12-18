@@ -36,6 +36,8 @@ pub struct CommonOptions {
     pub memory_mounts: Vec<String>,
     pub allowed_hosts: Vec<String>,
     pub secrets: Vec<SecretSpec>,
+    /// guest env var exposing the shared secret marker (`--secret-marker-env`, empty = not exposed)
+    pub secret_marker_env: Option<String>,
     /// tier-2 hook policy file (`--hooks-script`)
     pub hooks_script: Option<String>,
     /// image selector (asset dir, build id, or name:tag)
@@ -422,6 +424,11 @@ fn parse_common(
         "--host-secret" => {
             let spec = value("--host-secret requires an argument")?;
             c.secrets.push(parse_host_secret(spec, env).map_err(message)?);
+        }
+        "--secret-marker-env" => {
+            let name =
+                args.get(next).ok_or_else(|| usage("--secret-marker-env requires an argument"))?;
+            c.secret_marker_env = Some(name.clone());
         }
         "--dns" => {
             let mode = args.get(next).map(String::as_str).unwrap_or("");

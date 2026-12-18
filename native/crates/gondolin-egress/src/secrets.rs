@@ -17,6 +17,14 @@ struct Range {
     end: usize,
 }
 
+/// The shared placeholder marker and the guest env var exposing it.
+#[derive(Clone, Copy)]
+struct Marker<'a> {
+    value: &'a str,
+    /// guest env var holding the marker (`$GONDOLIN_SECRET`), for error messages
+    env: Option<&'a str>,
+}
+
 struct Replacement<'a> {
     start: usize,
     end: usize,
@@ -37,7 +45,11 @@ pub fn apply_secrets(rules: &HttpRules, head: &mut RequestHead) -> Result<(), Bl
     let hostname = url_hostname(&head.url);
     let entries = &rules.secrets;
     let marker = match rules.placeholder_mode {
-        PlaceholderMode::Shared => rules.marker.as_deref(),
+        PlaceholderMode::Shared => rules
+            .marker
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|value| Marker { value, env: rules.marker_env.as_deref() }),
         PlaceholderMode::Unique => None,
     };
 
@@ -48,7 +60,8 @@ pub fn apply_secrets(rules: &HttpRules, head: &mut RequestHead) -> Result<(), Bl
         rules.replace_secrets_in_query,
     )?;
 
-    if entries.is_empty() {
+    // with a marker, references to unknown secrets are still rejected
+    if entries.is_empty() && marker.is_none() {
         return Ok(());
     }
 
@@ -258,25 +271,25 @@ fn replace_in_string(
     value: &str,
     hostname: &str,
     entries: &[SecretRule],
-    marker: Option<&str>,
+    marker: Option<Marker<'_>>,
 ) -> Result<String, Blocked> {
     let secret_ranges: Vec<Range> =
         entries.iter().flat_map(|e| match_ranges(value, &e.value)).collect();
     let mut replacements: Vec<Replacement<'_>> = Vec::new();
-    collect_marker_ranges(value, entries, marker, &mut replacements);
+    collect_marker_ranges(value, hostname, entries, marker, &mut replacements)?;
     collect_legacy_ranges(value, entries, marker, &mut replacements);
     replacements.retain(|r| !covered(Range { start: r.start, end: r.end }, &secret_ranges));
     apply_replacements(value, hostname, replacements)
 }
 
-fn marker_placeholder(marker: &str, entry: &SecretRule) -> String {
-    format!("{marker}.{}", entry.identifier)
+fn marker_placeholder(marker: Marker<'_>, entry: &SecretRule) -> String {
+    format!("{}.{}", marker.value, entry.identifier)
 }
 
 fn collect_legacy_ranges<'a>(
     value: &str,
     entries: &'a [SecretRule],
-    marker: Option<&str>,
+    marker: Option<Marker<'_>>,
     out: &mut Vec<Replacement<'a>>,
 ) {
     for entry in entries {
@@ -293,22 +306,26 @@ fn collect_legacy_ranges<'a>(
 
 fn collect_marker_ranges<'a>(
     value: &str,
+    hostname: &str,
     entries: &'a [SecretRule],
-    marker: Option<&str>,
+    marker: Option<Marker<'_>>,
     out: &mut Vec<Replacement<'a>>,
-) {
+) -> Result<(), Blocked> {
     let Some(marker) = marker else {
-        return;
+        return Ok(());
     };
-    let prefix = format!("{marker}.");
     let bytes = value.as_bytes();
     let mut from = 0;
     while from < value.len() {
-        let Some(idx) = value[from..].find(&prefix) else {
+        let Some(idx) = value[from..].find(marker.value) else {
             break;
         };
         let start = from + idx;
-        let ident_start = start + prefix.len();
+        let after = start + marker.value.len();
+        if bytes.get(after) != Some(&b'.') {
+            return Err(missing_secret_name(marker, hostname, entries));
+        }
+        let ident_start = after + 1;
         let mut ident_end = ident_start;
         while ident_end < bytes.len()
             && (bytes[ident_end].is_ascii_alphanumeric()
@@ -318,15 +335,95 @@ fn collect_marker_ranges<'a>(
             ident_end += 1;
         }
         let identifier = &value[ident_start..ident_end];
-        if !identifier.is_empty()
-            && let Some(entry) = entries.iter().find(|e| {
-                e.identifier == identifier && e.placeholder == marker_placeholder(marker, e)
-            })
-        {
-            out.push(Replacement { start, end: ident_end, entry });
+        if identifier.is_empty() {
+            return Err(missing_secret_name(marker, hostname, entries));
         }
-        from = ident_start;
+        match entries
+            .iter()
+            .find(|e| e.identifier == identifier && e.placeholder == marker_placeholder(marker, e))
+        {
+            Some(entry) => out.push(Replacement { start, end: ident_end, entry }),
+            None => return Err(unknown_secret(marker, identifier, hostname, entries)),
+        }
+        from = ident_end;
     }
+    Ok(())
+}
+
+/// How errors name the marker: `the $GONDOLIN_SECRET placeholder`.
+fn placeholder_label(marker: Marker<'_>) -> String {
+    match marker.env {
+        Some(env) => format!("the ${env} placeholder"),
+        None => "the shared secret placeholder".into(),
+    }
+}
+
+/// An example reference (`$GONDOLIN_SECRET.name`); `None` without a marker env.
+fn example_ref(marker: Marker<'_>, identifier: &str) -> Option<String> {
+    marker.env.map(|env| format!("${env}.{identifier}"))
+}
+
+/// Secret names reachable through the marker.
+fn marker_names<'a>(marker: Marker<'_>, entries: &'a [SecretRule]) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|e| !e.deleted && e.placeholder == marker_placeholder(marker, e))
+        .map(|e| e.identifier.as_str())
+        .collect()
+}
+
+fn available_names(names: &[&str]) -> String {
+    if names.is_empty() {
+        "no secrets are configured for this sandbox".into()
+    } else {
+        format!("available names: {}", names.join(", "))
+    }
+}
+
+fn missing_secret_name(marker: Marker<'_>, hostname: &str, entries: &[SecretRule]) -> Blocked {
+    let names = marker_names(marker, entries);
+    let example = example_ref(marker, names.first().copied().unwrap_or("github_token"))
+        .map(|e| format!(" (like {e})"))
+        .unwrap_or_default();
+    Blocked::forbidden(format!(
+        "request to {} not sent: {} must be followed by .<secret name>{example}; {}",
+        unknown(hostname),
+        placeholder_label(marker),
+        available_names(&names),
+    ))
+}
+
+fn unknown_secret(
+    marker: Marker<'_>,
+    identifier: &str,
+    hostname: &str,
+    entries: &[SecretRule],
+) -> Blocked {
+    let lower = identifier.to_ascii_lowercase();
+    let hint = match entries.iter().find(|e| e.identifier == lower && !e.deleted) {
+        Some(entry) if entry.placeholder == marker_placeholder(marker, entry) => {
+            match example_ref(marker, &entry.identifier) {
+                Some(e) => format!("names are lowercase: use {e}"),
+                None => format!("names are lowercase: use .{}", entry.identifier),
+            }
+        }
+        // the secret's own env var is named after the secret
+        Some(entry) => {
+            format!("secret {} has its own placeholder: use ${} instead", entry.name, entry.name)
+        }
+        None => {
+            let name = identifier.to_ascii_uppercase().replace('-', "_");
+            format!(
+                "{}. The credential is not available to this sandbox: ask for it to be added as a host secret named {name} instead of working around it",
+                available_names(&marker_names(marker, entries)),
+            )
+        }
+    };
+    Blocked::forbidden(format!(
+        "request to {} not sent: unknown secret name \"{identifier}\" after {}; {hint}",
+        unknown(hostname),
+        placeholder_label(marker),
+    ))
 }
 
 fn apply_replacements(
@@ -365,7 +462,7 @@ fn replace_in_url_parameters(
     url: &str,
     hostname: &str,
     entries: &[SecretRule],
-    marker: Option<&str>,
+    marker: Option<Marker<'_>>,
 ) -> Result<String, Blocked> {
     let Ok(mut parsed) = Url::parse(url) else {
         return Ok(url.to_string());
@@ -481,7 +578,7 @@ fn replace_basic_auth(
     value: &str,
     hostname: &str,
     entries: &[SecretRule],
-    marker: Option<&str>,
+    marker: Option<Marker<'_>>,
 ) -> Result<String, Blocked> {
     if !is_auth_header(name) {
         return Ok(value.to_string());
@@ -551,6 +648,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.headers[0].1, "Bearer secret-value");
+    }
+
+    #[test]
+    fn marker_references_by_name() {
+        fn ok(r: &HttpRules, v: &str) -> Result<RequestHead, Blocked> {
+            run(r, head("https://example.com/", &[("authorization", v)]))
+        }
+        fn err(r: &HttpRules, v: &str) -> String {
+            ok(r, v).unwrap_err().message
+        }
+        let mut r = rules(vec![secret("API_KEY", "secret-value", &["example.com"])]);
+        r.marker_env = Some("GONDOLIN_SECRET".into());
+
+        assert_eq!(
+            ok(&r, &format!("Bearer {MARKER}.api_key")).unwrap().headers[0].1,
+            "Bearer secret-value"
+        );
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}.foo")),
+            "request to example.com not sent: unknown secret name \"foo\" after the $GONDOLIN_SECRET placeholder; available names: api_key. The credential is not available to this sandbox: ask for it to be added as a host secret named FOO instead of working around it"
+        );
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}.API_KEY")),
+            "request to example.com not sent: unknown secret name \"API_KEY\" after the $GONDOLIN_SECRET placeholder; names are lowercase: use $GONDOLIN_SECRET.api_key"
+        );
+        let missing = "request to example.com not sent: the $GONDOLIN_SECRET placeholder must be followed by .<secret name> (like $GONDOLIN_SECRET.api_key); available names: api_key";
+        assert_eq!(err(&r, &format!("Bearer {MARKER}")), missing);
+        assert_eq!(err(&r, &format!("Bearer {MARKER}.")), missing);
+        assert_eq!(err(&r, &format!("Bearer {MARKER}-api_key")), missing);
+        // inside Basic auth
+        let basic = base64_encode(format!("user:{MARKER}.nope").as_bytes());
+        assert!(err(&r, &format!("Basic {basic}")).contains("unknown secret name \"nope\""));
+        // a second reference after a valid one
+        assert!(
+            err(&r, &format!("{MARKER}.api_key {MARKER}.other"))
+                .contains("unknown secret name \"other\"")
+        );
+
+        // a renamed marker env is named in the messages
+        r.marker_env = Some("SECRETS".into());
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}.API_KEY")),
+            "request to example.com not sent: unknown secret name \"API_KEY\" after the $SECRETS placeholder; names are lowercase: use $SECRETS.api_key"
+        );
+
+        // secrets with their own placeholder are not reachable through the marker
+        let mut custom = secret("OTHER", "v", &["example.com"]);
+        custom.placeholder = "custom_placeholder_value".into();
+        r.secrets.push(custom);
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}.other")),
+            "request to example.com not sent: unknown secret name \"other\" after the $SECRETS placeholder; secret OTHER has its own placeholder: use $OTHER instead"
+        );
+
+        // without an exposed marker env and without secrets
+        r.marker_env = None;
+        r.secrets.clear();
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}.foo")),
+            "request to example.com not sent: unknown secret name \"foo\" after the shared secret placeholder; no secrets are configured for this sandbox. The credential is not available to this sandbox: ask for it to be added as a host secret named FOO instead of working around it"
+        );
+        assert_eq!(
+            err(&r, &format!("Bearer {MARKER}")),
+            "request to example.com not sent: the shared secret placeholder must be followed by .<secret name>; no secrets are configured for this sandbox"
+        );
+    }
+
+    #[test]
+    fn marker_references_in_query() {
+        let mut r = rules(vec![secret("API_KEY", "secret-value", &["example.com"])]);
+        r.marker_env = Some("GONDOLIN_SECRET".into());
+        r.replace_secrets_in_query = true;
+        let out =
+            run(&r, head(&format!("https://example.com/x?key={MARKER}.api_key"), &[])).unwrap();
+        assert_eq!(out.url, "https://example.com/x?key=secret-value");
+        assert!(
+            run(&r, head(&format!("https://example.com/x?key={MARKER}.nope"), &[]))
+                .unwrap_err()
+                .message
+                .contains("unknown secret name \"nope\" after the $GONDOLIN_SECRET placeholder")
+        );
     }
 
     #[test]

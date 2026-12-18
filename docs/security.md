@@ -241,7 +241,9 @@ ICMP ECHOs are synthetic in this model; any IP can be pinged.
 Gondolin's secret strategy is:
 
 - The guest receives **placeholders** as environment variables (by default,
-  `GONDOLIN_SECRET_<random>`).
+  `<random-marker>.<secret name>`), plus the shared marker itself as
+  `$GONDOLIN_SECRET`, so `$GONDOLIN_SECRET.<secret name>` is the same
+  placeholder (see [Secrets](./secrets.md#referencing-secrets-by-name)).
 - When the guest makes an HTTP request, the host request hook
   (`createHttpHooks().httpHooks.onRequest`) scans outbound headers and **replaces
   placeholders with real secret values** *only* if the destination hostname
@@ -254,6 +256,10 @@ Gondolin's secret strategy is:
     and the token is re-encoded.
 - If a placeholder is found but the destination host is not allowed, the request
   is blocked.
+- If the shared marker is followed by a name that is not a configured secret,
+  or by no name at all, the request is blocked with an error that names the
+  unknown secret and lists the names (never the values) of the available ones,
+  instead of sending the placeholder upstream.
 
 **Guarantee:** if you only pass secrets via this mechanism, the guest cannot
 read the real secret values from its process environment, disk, or memory

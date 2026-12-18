@@ -72,6 +72,8 @@ export type NativeHttpRules = {
   placeholder_mode: SecretPlaceholderMode;
   /** random marker of shared placeholders (absent in unique mode) */
   marker?: string;
+  /** guest env var exposing `marker`, named in error messages */
+  marker_env?: string;
 };
 
 /** Value stored under {@link NATIVE_HTTP_POLICY} */
@@ -103,6 +105,8 @@ export type CreateHttpHooksOptions = {
   replaceSecretsInQuery?: boolean;
   /** secret placeholder strategy (default: `shared`) */
   secretPlaceholderMode?: SecretPlaceholderMode;
+  /** guest env var holding the shared marker (default: `GONDOLIN_SECRET`, `null` = not exposed) */
+  secretMarkerEnv?: string | null;
   /** whether to block internal ip ranges (default: true) */
   blockInternalRanges?: boolean;
   /** custom request policy callback */
@@ -168,6 +172,8 @@ type SecretEntry = {
 type SecretReplacementContext = {
   mode: SecretPlaceholderMode;
   marker?: string;
+  /** guest env var exposing the marker, named in error messages */
+  markerEnv?: string;
 };
 
 export function makePlaceholderFunc(
@@ -194,11 +200,18 @@ export function makePlaceholderFunc(
   };
 }
 
+/** default guest env var exposing the shared secret marker */
+export const DEFAULT_SECRET_MARKER_ENV = "GONDOLIN_SECRET";
+
 export function createHttpHooks(
   options: CreateHttpHooksOptions = {},
 ): CreateHttpHooksResult {
   const env: Record<string, string> = {};
   const secretPlaceholderMode = options.secretPlaceholderMode ?? "shared";
+  const secretMarkerEnv = resolveSecretMarkerEnv(
+    options.secretMarkerEnv,
+    secretPlaceholderMode,
+  );
   const secretMarker =
     secretPlaceholderMode === "shared" ? makeSecretMarker() : undefined;
   const blockInternalRanges = options.blockInternalRanges ?? true;
@@ -238,6 +251,22 @@ export function createHttpHooks(
       hosts: uniqueHosts(secret.hosts),
       deleted: false,
     });
+  }
+
+  let exposedMarkerEnv: string | undefined;
+  if (secretMarker && secretMarkerEnv) {
+    const usesMarker = Array.from(secretEntries.values()).some(
+      (entry) => entry.placeholder === `${secretMarker}.${entry.identifier}`,
+    );
+    if (usesMarker) {
+      if (secretEntries.has(secretMarkerEnv)) {
+        throw new Error(
+          `secret marker env ${secretMarkerEnv} collides with secret ${secretMarkerEnv}`,
+        );
+      }
+      env[secretMarkerEnv] = secretMarker;
+      exposedMarkerEnv = secretMarkerEnv;
+    }
   }
 
   const allowedInternalHosts = uniqueHosts(options.allowedInternalHosts ?? []);
@@ -314,6 +343,7 @@ export function createHttpHooks(
     const replacementContext: SecretReplacementContext = {
       mode: secretPlaceholderMode,
       marker: secretMarker,
+      markerEnv: exposedMarkerEnv,
     };
 
     // Defense-in-depth: if the request already contains real secret values (eg: because
@@ -427,6 +457,7 @@ export function createHttpHooks(
       replace_secrets_in_query: options.replaceSecretsInQuery ?? false,
       placeholder_mode: secretPlaceholderMode,
       ...(secretMarker ? { marker: secretMarker } : {}),
+      ...(exposedMarkerEnv ? { marker_env: exposedMarkerEnv } : {}),
     }),
     user: {
       isRequestAllowed: options.isRequestAllowed,
@@ -482,6 +513,26 @@ function resolveSecretPlaceholder(
   }
 
   return placeholder;
+}
+
+function resolveSecretMarkerEnv(
+  name: string | null | undefined,
+  mode: SecretPlaceholderMode,
+): string | null {
+  if (name === null) return null;
+  if (mode !== "shared") {
+    if (name !== undefined) {
+      throw new Error(
+        "secretMarkerEnv requires secretPlaceholderMode 'shared'",
+      );
+    }
+    return null;
+  }
+  const resolved = name ?? DEFAULT_SECRET_MARKER_ENV;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(resolved)) {
+    throw new Error(`invalid secret marker env name: ${resolved}`);
+  }
+  return resolved;
 }
 
 function makeDefaultSecretPlaceholder(): string {
@@ -952,7 +1003,8 @@ function replaceSecretPlaceholdersInHeaders(
   entries: SecretEntry[],
   context: SecretReplacementContext,
 ): Headers {
-  if (entries.length === 0) return incomingHeaders;
+  // with a marker, references to unknown secrets are still rejected
+  if (entries.length === 0 && !sharedMarker(context)) return incomingHeaders;
 
   let headers: Headers | null = null;
 
@@ -995,7 +1047,7 @@ function replaceSecretPlaceholdersInUrlParameters(
   enabled: boolean,
   context: SecretReplacementContext,
 ): string {
-  if (!enabled || entries.length === 0) return url;
+  if (!enabled || (entries.length === 0 && !sharedMarker(context))) return url;
 
   let parsed: URL;
   try {
@@ -1082,7 +1134,7 @@ function replaceSecretPlaceholdersInString(
     collectStringMatchRanges(value, entry.value),
   );
   const replacements = [
-    ...collectMarkerSecretReferenceRanges(value, entries, context),
+    ...collectMarkerSecretReferenceRanges(value, hostname, entries, context),
     ...collectLegacySecretReferenceRanges(value, entries, context),
   ].filter(
     (replacement) =>
@@ -1147,54 +1199,133 @@ function applySecretReplacements(
   return updated + value.slice(offset);
 }
 
+function sharedMarker(context: SecretReplacementContext): string | undefined {
+  return context.mode === "shared" && context.marker
+    ? context.marker
+    : undefined;
+}
+
+function isMarkerPlaceholder(marker: string, entry: SecretEntry): boolean {
+  return entry.placeholder === `${marker}.${entry.identifier}`;
+}
+
 function collectMarkerSecretReferenceRanges(
   value: string,
+  hostname: string,
   entries: SecretEntry[],
   context: SecretReplacementContext,
 ): Array<{ start: number; end: number; entry: SecretEntry }> {
-  if (context.mode !== "shared" || !context.marker) {
-    return [];
-  }
+  const marker = sharedMarker(context);
+  if (!marker) return [];
 
-  const byIdentifier = new Map(
-    entries
-      .filter(
-        (entry) =>
-          entry.placeholder === `${context.marker}.${entry.identifier}`,
-      )
-      .map((entry) => [entry.identifier, entry]),
-  );
   const replacements: Array<{
     start: number;
     end: number;
     entry: SecretEntry;
   }> = [];
-  const prefix = `${context.marker}.`;
 
   let searchFrom = 0;
   while (searchFrom < value.length) {
-    const start = value.indexOf(prefix, searchFrom);
+    const start = value.indexOf(marker, searchFrom);
     if (start === -1) break;
 
-    const identifierStart = start + prefix.length;
+    const after = start + marker.length;
+    if (value[after] !== ".") {
+      throw missingSecretNameError(context, hostname, entries);
+    }
+    const identifierStart = after + 1;
     let identifierEnd = identifierStart;
-
-    while (identifierEnd < value.length) {
-      const ch = value[identifierEnd]!;
-      if (!/[A-Za-z0-9_-]/.test(ch)) break;
+    while (
+      identifierEnd < value.length &&
+      /[A-Za-z0-9_-]/.test(value[identifierEnd]!)
+    ) {
       identifierEnd += 1;
     }
 
     const identifier = value.slice(identifierStart, identifierEnd);
-    const entry = byIdentifier.get(identifier);
-    if (identifier && entry) {
-      replacements.push({ start, end: identifierEnd, entry });
+    if (!identifier) {
+      throw missingSecretNameError(context, hostname, entries);
     }
+    const entry = entries.find(
+      (e) => e.identifier === identifier && isMarkerPlaceholder(marker, e),
+    );
+    if (!entry) {
+      throw unknownSecretError(context, identifier, hostname, entries);
+    }
+    replacements.push({ start, end: identifierEnd, entry });
 
-    searchFrom = identifierStart;
+    searchFrom = identifierEnd;
   }
 
   return replacements;
+}
+
+/** How errors name the marker: `the $GONDOLIN_SECRET placeholder` */
+function placeholderLabel(context: SecretReplacementContext): string {
+  return context.markerEnv
+    ? `the $${context.markerEnv} placeholder`
+    : "the shared secret placeholder";
+}
+
+/** An example reference (`$GONDOLIN_SECRET.name`), if the marker env is known */
+function exampleRef(
+  context: SecretReplacementContext,
+  identifier: string,
+): string | undefined {
+  return context.markerEnv ? `$${context.markerEnv}.${identifier}` : undefined;
+}
+
+/** Secret names reachable through the marker */
+function markerNames(
+  context: SecretReplacementContext,
+  entries: SecretEntry[],
+): string[] {
+  const marker = sharedMarker(context)!;
+  return entries
+    .filter((e) => !e.deleted && isMarkerPlaceholder(marker, e))
+    .map((e) => e.identifier);
+}
+
+function availableNames(names: string[]): string {
+  return names.length === 0
+    ? "no secrets are configured for this sandbox"
+    : `available names: ${names.join(", ")}`;
+}
+
+function missingSecretNameError(
+  context: SecretReplacementContext,
+  hostname: string,
+  entries: SecretEntry[],
+): HttpRequestBlockedError {
+  const names = markerNames(context, entries);
+  const example = exampleRef(context, names[0] ?? "github_token");
+  return new HttpRequestBlockedError(
+    `request to ${hostname || "unknown"} not sent: ${placeholderLabel(context)} must be followed by .<secret name>${example ? ` (like ${example})` : ""}; ${availableNames(names)}`,
+  );
+}
+
+function unknownSecretError(
+  context: SecretReplacementContext,
+  identifier: string,
+  hostname: string,
+  entries: SecretEntry[],
+): HttpRequestBlockedError {
+  const marker = sharedMarker(context)!;
+  const lower = identifier.toLowerCase();
+  const entry = entries.find((e) => e.identifier === lower && !e.deleted);
+  let hint: string;
+  if (entry && isMarkerPlaceholder(marker, entry)) {
+    hint = `names are lowercase: use ${exampleRef(context, entry.identifier) ?? `.${entry.identifier}`}`;
+  } else if (entry) {
+    // the secret's own env var is named after the secret
+    hint = `secret ${entry.name} has its own placeholder: use $${entry.name} instead`;
+  } else {
+    const name = identifier.toUpperCase().replaceAll("-", "_");
+    hint = `${availableNames(markerNames(context, entries))}. The credential is not available to this sandbox: ask for it to be added as a host secret named ${name} instead of working around it`;
+  }
+  return new HttpRequestBlockedError(
+    `request to ${hostname || "unknown"} not sent: unknown secret name "${identifier}" after ${placeholderLabel(context)}; ${hint}`,
+  );
 }
 
 function assertSecretAllowedForHost(

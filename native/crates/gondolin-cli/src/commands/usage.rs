@@ -33,6 +33,8 @@ Network Options:
   --host-secret NAME@HOST[,HOST...][=VALUE]
                                   Add secret for explicit hosts
                                   If =VALUE is omitted, reads from $NAME
+  --secret-marker-env NAME        Guest env var with the secret marker ($NAME.foo = secret FOO;
+                                  default: GONDOLIN_SECRET, empty = not exposed)
   --dns MODE                      DNS mode: synthetic|trusted|open (default: synthetic)
   --dns-trusted-server IP         Trusted resolver IPv4 (repeatable; trusted mode)
   --dns-synthetic-host-mapping M  Synthetic DNS mapping: single|per-host

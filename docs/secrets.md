@@ -32,6 +32,45 @@ fully random placeholder like `GONDOLIN_SECRET_<random>`.
 
 If a placeholder is used for a disallowed host, the request is blocked.
 
+## Referencing Secrets by Name
+
+In `shared` mode the guest also gets the marker itself as `$GONDOLIN_SECRET`,
+so a secret can be referenced by name without knowing its env var:
+
+```bash
+curl -H "Authorization: Bearer $GONDOLIN_SECRET.github_token" https://api.github.com/user
+```
+
+Only `$GONDOLIN_SECRET` is a variable here; `.github_token` is plain text
+appended to its value, and the result is the same placeholder as
+`$GITHUB_TOKEN`. The name after the dot is the secret name lowercased, with
+runs of characters other than `a-z0-9_-` replaced by `_` (`GITHUB_TOKEN` →
+`github_token`). Only configured secrets are substituted, and only for their
+hosts.
+
+Gondolin only sees the expanded request, not which variable the marker came
+from (the guest may copy it into a variable of its own). If the name after the
+marker is not a configured secret, or the marker has no name after it, the
+request is not sent: it fails with `403 Forbidden` and a message that says what
+was wrong and how to fix it, for example:
+
+```
+403 Forbidden: request to api.github.com not sent: unknown secret name "github_token" after the $GONDOLIN_SECRET placeholder; available names: api_key. The credential is not available to this sandbox: ask for it to be added as a host secret named GITHUB_TOKEN instead of working around it
+```
+
+This check covers request headers (including Basic auth) and, with
+`replaceSecretsInQuery`, the query string.
+
+Use `secretMarkerEnv` (SDK) or `--secret-marker-env NAME` (CLI) to expose the
+marker under another name, or `secretMarkerEnv: null` /
+`--secret-marker-env ''` to not expose it. The variable is only set when at
+least one secret uses a generated shared placeholder.
+
+The marker does not make anything reachable that the per-secret variables do
+not: anyone with one placeholder can derive it (`${NAME%.*}`). If the guest
+should not be able to address other secrets by name, use
+`secretPlaceholderMode: "unique"`.
+
 > **Secrets do not restrict egress.** A secret's `hosts` only say where its
 > placeholder may be substituted. Without `allowedHosts` (SDK) or
 > `--allow-host` (CLI), the guest can still reach every public host; it just

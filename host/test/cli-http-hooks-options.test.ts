@@ -35,8 +35,13 @@ test("buildVmOptions keeps implicit open egress for host secrets without --allow
   assert.ok(vmOptions.httpHooks);
   assert.deepEqual(vmOptions.env, {
     API_KEY: vmOptions.env.API_KEY,
+    GONDOLIN_SECRET: vmOptions.env.GONDOLIN_SECRET,
   });
   assert.match(vmOptions.env.API_KEY, /^[0-9a-f]{48}\.api_key$/);
+  assert.equal(
+    vmOptions.env.API_KEY,
+    `${vmOptions.env.GONDOLIN_SECRET}.api_key`,
+  );
   assert.equal(
     await vmOptions.httpHooks.isIpAllowed({
       hostname: "unrelated.example",

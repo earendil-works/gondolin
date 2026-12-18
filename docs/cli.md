@@ -144,6 +144,13 @@ without exposing them inside the VM (for HTTP/TLS-mediated flows). See
       secret may be substituted. Without `--allow-host` the guest can still
       reach any public host (with the placeholder, not the secret); with
       `--allow-host`, list the secret's hosts there too
+    - The guest also gets `$GONDOLIN_SECRET`, the shared placeholder marker:
+      `$GONDOLIN_SECRET.name` refers to secret `NAME` (lowercased, other
+      characters than `a-z0-9_-` become `_`)
+
+- `--secret-marker-env NAME`
+    - Expose the shared placeholder marker as `$NAME` instead of
+      `$GONDOLIN_SECRET`; an empty `NAME` does not expose it
 
 - `--hooks-script FILE`
     - Run a tier-2 hook policy (JavaScript defining `onRequest`,

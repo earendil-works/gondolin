@@ -82,6 +82,7 @@ await vm.close();
 | `secrets` | secrets by env var name: `{ hosts, value, placeholder? }` (see [Secrets](./secrets.md)) |
 | `replaceSecretsInQuery` | also substitute placeholders in the URL query string (default: `false`) |
 | `secretPlaceholderMode` | `"shared"` (default) or `"unique"` placeholder format |
+| `secretMarkerEnv` | guest env var holding the shared marker (default: `"GONDOLIN_SECRET"`, `null`: not exposed; see [Secrets](./secrets.md#referencing-secrets-by-name)) |
 | `isRequestAllowed`, `isIpAllowed`, `onRequest`, `onResponse` | callbacks: your own functions ([tier 3](#hooks-in-your-process)) or a spread `createDjsHooks()` policy ([tier 2](#tier-2-policies)) |
 
 The CLI flags `--allow-host` and `--host-secret` build the same declarative

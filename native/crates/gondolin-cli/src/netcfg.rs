@@ -80,6 +80,7 @@ pub fn flags(common: &CommonOptions) -> Result<NetFlags, String> {
                 value: s.value.clone(),
             })
             .collect(),
+        secret_marker_env: common.secret_marker_env.clone(),
         disable_websockets: common.disable_websockets,
         dns,
         tcp_maps: common.tcp_host_mappings.clone(),
@@ -107,6 +108,10 @@ pub fn compile(common: &CommonOptions, ctx: &Context<'_>) -> Result<Net, String>
         {
             guest_env.push(format!("{}={p}", s.name));
         }
+    }
+    // the marker env follows the secrets (`createHttpHooks`)
+    if let Some((name, marker)) = &compiled.secret_marker_env {
+        guest_env.push(format!("{name}={marker}"));
     }
     let mut net = compiled.net;
     if let Some(file) = &common.hooks_script {

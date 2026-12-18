@@ -90,6 +90,7 @@ export {
 export {
   createHttpHooks,
   makePlaceholderFunc,
+  DEFAULT_SECRET_MARKER_ENV,
   BASE32_ALPHABET,
   BASE32_HEX_ALPHABET,
   BASE62_ALPHABET,

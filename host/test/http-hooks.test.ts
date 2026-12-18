@@ -468,6 +468,149 @@ test("http hooks replace secret placeholders", async () => {
   assert.equal(request.headers.get("authorization"), "Bearer secret-value");
 });
 
+test("http hooks expose the shared secret marker env", async () => {
+  const { httpHooks, env } = createHttpHooks({
+    secrets: {
+      API_KEY: { hosts: ["example.com"], value: "secret-value" },
+      "Other Token": { hosts: ["example.com"], value: "other-value" },
+    },
+  });
+
+  assert.match(env.GONDOLIN_SECRET, /^[0-9a-f]{48}$/);
+  assert.equal(env.API_KEY, `${env.GONDOLIN_SECRET}.api_key`);
+
+  const request = await runRequestHook(
+    httpHooks.onRequest!,
+    makeRequest({
+      method: "GET",
+      url: "https://example.com/data",
+      headers: {
+        authorization: `Bearer ${env.GONDOLIN_SECRET}.other_token`,
+      },
+    }),
+  );
+  assert.equal(request.headers.get("authorization"), "Bearer other-value");
+});
+
+test("http hooks reject references to unknown secrets", async () => {
+  const { httpHooks, env } = createHttpHooks({
+    secrets: {
+      API_KEY: { hosts: ["example.com"], value: "secret-value" },
+      OTHER: {
+        hosts: ["example.com"],
+        value: "v",
+        placeholder: "custom_placeholder_value",
+      },
+    },
+  });
+  const M = env.GONDOLIN_SECRET;
+  const send = (authorization: string) =>
+    runRequestHook(
+      httpHooks.onRequest!,
+      makeRequest({
+        method: "GET",
+        url: "https://example.com/data",
+        headers: { authorization },
+      }),
+    );
+  const rejects = (authorization: string, message: string) =>
+    assert.rejects(send(authorization), (err: any) => {
+      assert.equal(err.name, "HttpRequestBlockedError");
+      assert.equal(err.status, 403);
+      assert.equal(err.message, message);
+      return true;
+    });
+
+  await rejects(
+    `Bearer ${M}.foo`,
+    'request to example.com not sent: unknown secret name "foo" after the $GONDOLIN_SECRET placeholder; available names: api_key. The credential is not available to this sandbox: ask for it to be added as a host secret named FOO instead of working around it',
+  );
+  await rejects(
+    `Bearer ${M}.API_KEY`,
+    'request to example.com not sent: unknown secret name "API_KEY" after the $GONDOLIN_SECRET placeholder; names are lowercase: use $GONDOLIN_SECRET.api_key',
+  );
+  await rejects(
+    `Bearer ${M}.other`,
+    'request to example.com not sent: unknown secret name "other" after the $GONDOLIN_SECRET placeholder; secret OTHER has its own placeholder: use $OTHER instead',
+  );
+  const missing =
+    "request to example.com not sent: the $GONDOLIN_SECRET placeholder must be followed by .<secret name> (like $GONDOLIN_SECRET.api_key); available names: api_key";
+  await rejects(`Bearer ${M}`, missing);
+  await rejects(`Bearer ${M}-api_key`, missing);
+  await rejects(
+    `Basic ${Buffer.from(`user:${M}.nope`).toString("base64")}`,
+    'request to example.com not sent: unknown secret name "nope" after the $GONDOLIN_SECRET placeholder; available names: api_key. The credential is not available to this sandbox: ask for it to be added as a host secret named NOPE instead of working around it',
+  );
+
+  const request = await send(`Bearer ${M}.api_key`);
+  assert.equal(request.headers.get("authorization"), "Bearer secret-value");
+});
+
+test("unknown secret errors name the configured marker env", async () => {
+  const secrets = { API_KEY: { hosts: ["example.com"], value: "v" } };
+  const send = (
+    hooks: ReturnType<typeof createHttpHooks>,
+    authorization: string,
+  ) =>
+    runRequestHook(
+      hooks.httpHooks.onRequest!,
+      makeRequest({
+        method: "GET",
+        url: "https://example.com/",
+        headers: { authorization },
+      }),
+    );
+
+  const renamed = createHttpHooks({ secrets, secretMarkerEnv: "SECRETS" });
+  await assert.rejects(send(renamed, `Bearer ${renamed.env.SECRETS}.API_KEY`), {
+    message:
+      'request to example.com not sent: unknown secret name "API_KEY" after the $SECRETS placeholder; names are lowercase: use $SECRETS.api_key',
+  });
+
+  const hidden = createHttpHooks({ secrets, secretMarkerEnv: null });
+  const marker = hidden.env.API_KEY!.split(".")[0];
+  await assert.rejects(send(hidden, `Bearer ${marker}`), {
+    message:
+      "request to example.com not sent: the shared secret placeholder must be followed by .<secret name>; available names: api_key",
+  });
+});
+
+test("http hooks allow rebinding or hiding the secret marker env", () => {
+  const secrets = { API_KEY: { hosts: ["example.com"], value: "v" } };
+  const renamed = createHttpHooks({ secrets, secretMarkerEnv: "SECRETS" }).env;
+  assert.equal(renamed.GONDOLIN_SECRET, undefined);
+  assert.equal(renamed.API_KEY, `${renamed.SECRETS}.api_key`);
+
+  const hidden = createHttpHooks({ secrets, secretMarkerEnv: null }).env;
+  assert.deepEqual(Object.keys(hidden), ["API_KEY"]);
+
+  assert.deepEqual(createHttpHooks({ allowedHosts: ["a.com"] }).env, {});
+  assert.deepEqual(
+    Object.keys(
+      createHttpHooks({ secrets, secretPlaceholderMode: "unique" }).env,
+    ),
+    ["API_KEY"],
+  );
+
+  assert.throws(
+    () => createHttpHooks({ secrets, secretMarkerEnv: "1BAD" }),
+    /invalid secret marker env name/,
+  );
+  assert.throws(
+    () =>
+      createHttpHooks({
+        secrets,
+        secretMarkerEnv: "X",
+        secretPlaceholderMode: "unique",
+      }),
+    /requires secretPlaceholderMode 'shared'/,
+  );
+  assert.throws(
+    () => createHttpHooks({ secrets, secretMarkerEnv: "API_KEY" }),
+    /collides with secret API_KEY/,
+  );
+});
+
 test("http hooks support unique secret placeholder mode", async () => {
   const { httpHooks, env } = createHttpHooks({
     secretPlaceholderMode: "unique",

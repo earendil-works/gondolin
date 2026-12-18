@@ -23,6 +23,7 @@ import { NativeNetwork } from "../../../../../../host/src/native/net.ts";
 type Flags = {
   allow_hosts?: string[];
   secrets?: Array<{ name: string; hosts: string[]; value: string }>;
+  secret_marker_env?: string;
   disable_websockets?: boolean;
   dns?: {
     mode?: string;
@@ -80,6 +81,22 @@ const cases: Case[] = [
         { name: "foo_bar", hosts: [], value: "b" },
       ],
     },
+  },
+  {
+    name: "secret-marker-env-renamed",
+    flags: { secrets: [{ name: "TOKEN", hosts: ["a.example"], value: "x" }], secret_marker_env: "SECRETS" },
+  },
+  {
+    name: "secret-marker-env-hidden",
+    flags: { secrets: [{ name: "TOKEN", hosts: ["a.example"], value: "x" }], secret_marker_env: "" },
+  },
+  {
+    name: "secret-marker-env-invalid",
+    flags: { secrets: [{ name: "TOKEN", hosts: ["a.example"], value: "x" }], secret_marker_env: "1-BAD" },
+  },
+  {
+    name: "secret-marker-env-collision",
+    flags: { secrets: [{ name: "GONDOLIN_SECRET", hosts: ["a.example"], value: "x" }] },
   },
   { name: "disable-websockets", flags: { disable_websockets: true } },
   { name: "dns-trusted", flags: { dns: { mode: "trusted", trusted_servers: ["1.1.1.1", "9.9.9.9", "1.1.1.1"] } } },
@@ -155,6 +172,7 @@ function commonOptions(flags: Flags) {
     memoryMounts: [],
     allowedHosts: [...(flags.allow_hosts ?? [])],
     secrets: (flags.secrets ?? []).map((s) => ({ ...s, hosts: [...s.hosts] })),
+    secretMarkerEnv: flags.secret_marker_env,
     disableWebSockets: flags.disable_websockets,
     dnsMode: flags.dns?.mode,
     dnsTrustedServers: [...(flags.dns?.trusted_servers ?? [])],
