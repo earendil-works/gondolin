@@ -167,7 +167,20 @@ export function findMke2fs(): string {
   );
 }
 
-/** Create an ext4 rootfs image from a directory tree */
+/**
+ * Journal size of an automatically sized rootfs image in `MiB` (mke2fs's own
+ * default for a filesystem of a few hundred MiB); added on top of the space
+ * the files need
+ */
+export const ROOTFS_JOURNAL_MB = 16;
+
+/**
+ * Create an ext4 rootfs image from a directory tree.
+ *
+ * The filesystem has a journal, so a persistent root disk survives a crash
+ * or power loss of the host or the VMM: the guest's kernel replays the
+ * journal at the next mount instead of finding half-written metadata.
+ */
 export function createRootfsImage(
   mkfsCmd: string,
   imagePath: string,
@@ -177,13 +190,16 @@ export function createRootfsImage(
   ownershipEntries: RootfsOwnershipEntry[] = [],
 ): void {
   let sizeMb: number;
+  // a fixed size keeps mke2fs's default journal size for that size
+  let journalArgs: string[] = [];
 
   if (fixedSizeMb !== undefined) {
     sizeMb = fixedSizeMb;
   } else {
     const sizeKb = getDirSizeKb(sourceDir);
     const paddedKb = sizeKb + Math.floor(sizeKb / 5) + 65536;
-    sizeMb = Math.ceil(paddedKb / 1024);
+    sizeMb = Math.ceil(paddedKb / 1024) + ROOTFS_JOURNAL_MB;
+    journalArgs = ["-J", `size=${ROOTFS_JOURNAL_MB}`];
   }
 
   execFileSync(
@@ -198,7 +214,8 @@ export function createRootfsImage(
       "-m",
       "0",
       "-O",
-      "^has_journal",
+      "has_journal",
+      ...journalArgs,
       "-E",
       "lazy_itable_init=0,lazy_journal_init=0",
       "-b",
