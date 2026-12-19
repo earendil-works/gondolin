@@ -158,7 +158,7 @@ impl Client {
         ExecHandle { client: self.clone(), id, events: rx, unacked: 0 }
     }
 
-    /// Closes the client (its execs keep running in the guest).
+    /// Closes the client (the daemon hangs its running execs up).
     pub async fn close(&self) {
         self.engine.send(px::CLIENT_CLOSE, &px::ClientRef { client: self.id }).await;
         self.engine.unregister_client(self.id);

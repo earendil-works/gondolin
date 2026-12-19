@@ -10,7 +10,7 @@
 //! | dir | type | payload |
 //! |---|---|---|
 //! | c→d | `client_open` | [`ClientRef`] |
-//! | c→d | `client_close` | [`ClientRef`]: drops the client's execs (they keep running in the guest) |
+//! | c→d | `client_close` | [`ClientRef`]: drops the client and hangs its running execs up (stdin end, SIGHUP to the process group, SIGKILL after 1.5 s) |
 //! | c→d | `boot` | [`Boot`]: boot (or reboot with a changed configuration) the VM |
 //! | c→d | `exec` | [`Exec`] |
 //! | c→d | `stdin` | [`Stdin`] |

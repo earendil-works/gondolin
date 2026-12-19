@@ -405,13 +405,30 @@ const vm = await VM.create({ sessionLabel: "agent task 42" });
 ```
 
 A command run through the session socket belongs to the connection that
-started it: when the client disconnects (it exits, is killed or closes the
-socket) the session kills the command and the processes it started
-(`SIGKILL` to its process group, like aborting `vm.exec()`; guest images
-older than 0.15.0 cannot be signalled and only get their stdin closed). A
-client sends input with `stdin` messages after an `exec` with `stdin: true`,
-and signals its command with `{ type: "exec_signal", id, signal }` (a Linux
-signal number), answered by the command's `exec_response`.
+started it. When the client disconnects (it exits, is killed or closes the
+socket) the session hangs the command up, as a terminal going away does:
+
+- its stdin is closed and its process group gets `SIGHUP` at once;
+- if the guest has not reported its end 1.5 s later, its process group gets
+  `SIGKILL`;
+- its output is dropped (and the guest is allowed to keep writing, so a
+  command blocked on a full pipe can end).
+
+What ends with it: every process still in the command's process group, and
+whatever the command ends itself on `SIGHUP` or end of input. An interactive
+shell (`bash -i`, what `gondolin attach` runs) sends `SIGHUP` to its jobs, and
+servers such as Pi's `pi-env` end the commands they started. A process that
+left the group on its own (`setsid`, a daemon, a job of a shell that was
+killed rather than hung up) and is not ended by the command keeps running.
+Guest images older than 0.15.0 cannot be signalled: their commands only get
+their stdin closed.
+
+A client sends input with `stdin` messages after an `exec` with
+`stdin: true` (larger messages than the session's `maxStdinBytes` are split
+by the session), and signals its command with
+`{ type: "exec_signal", id, signal }` (a Linux signal number from 1 to 64; an
+invalid one is answered with `invalid_request` and the command is kept),
+answered by the command's `exec_response`.
 
 The registry helpers are exported for programmatic use: `listSessions()`,
 `findSession(idOrPrefix)`, `gcSessions()` and `connectToSession()`; see

@@ -671,8 +671,11 @@ exactly like the removed node engine's `SandboxServer` did (uint32 exec ids,
 global across clients) and implements its queueing and credit rules: exec admission limit, execs queued
 while a file operation runs, stdin queued against guest-granted credit with
 per-exec/total caps, pty resizes and output windows retried when the guest
-channel is full, disconnect semantics (a disconnected client's guest execs keep
-their ids until they finish). Daemon → controller: `client_status { client,
+channel is full, disconnect semantics (a disconnected client's running execs
+are hung up: their stdin ends and their process group gets SIGHUP at once,
+SIGKILL after 1.5 s if the guest has not reported their end; their output is
+dropped with its credit handed back so they can drain, and they keep their
+ids until they finish). Daemon → controller: `client_status { client,
 state }`, `client_error { client, id?, code, message }`, `client_closed {
 client }`, `exec_output { client, id, stream, data }`, `exec_response { client,
 id, exit_code, signal? }`, `client_stdin_ack { client, id, bytes }` (stdin

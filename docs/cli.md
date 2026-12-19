@@ -420,9 +420,12 @@ tar -C src -cf - . | gondolin exec --sock SESSION_ID --stdin -- tar -C /work -xf
 ```
 
 The command lives as long as `gondolin exec`: if the process exits or is
-killed before the command finishes, the session kills the command and the
-processes it started (`SIGKILL` to its process group), as aborting
-`vm.exec()` does.
+killed before the command finishes, the session hangs the command up (see
+[Sessions](./exec.md#sessions-and-attaching-from-outside) for exactly what
+that ends). A stdin that cannot be read fails `gondolin exec` (status 1)
+instead of passing a truncated input off as complete, and a session whose
+owner predates Gondolin 0.15.0 (it never acknowledges stdin) makes `--stdin`
+fail after 10 s without acknowledgement once 1 MiB is pending.
 
 ### `gondolin list`
 
@@ -456,8 +459,9 @@ gondolin attach <SESSION_ID> [options] [-- COMMAND [ARGS...]]
 - Default command is `bash -i` (falls back to `/bin/sh -i` if bash is
   unavailable)
 - `SESSION_ID` may be a full UUID or an unambiguous UUID prefix
-- `Ctrl-]` detaches locally: the VM keeps running, the attached command is
-  killed (a command ends with the client that started it)
+- `Ctrl-]` leaves: the VM keeps running and the attached command is hung up
+  (an interactive shell ends with its jobs; see
+  [Sessions](./exec.md#sessions-and-attaching-from-outside))
 - `--cwd PATH` sets working directory
 - `--env KEY=VALUE` sets environment variables (repeatable)
 
