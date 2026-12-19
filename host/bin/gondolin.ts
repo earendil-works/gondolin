@@ -34,6 +34,7 @@ import {
 } from "../src/build/trufflehog.ts";
 import { attachTty } from "../src/utils/tty-attach.ts";
 import { STDIN_HIGH_WATER_BYTES } from "../src/exec.ts";
+import { type ServeConfig, parseServeConfig } from "../src/serve-config.ts";
 import {
   getDefaultBuildConfig,
   serializeBuildConfig,
@@ -239,6 +240,9 @@ function usage() {
   );
   console.log(
     "  bash         Start an interactive shell session in the VM (bash -> sh fallback)",
+  );
+  console.log(
+    "  serve        Keep a VM running without a terminal (JSON configuration)",
   );
   console.log("  list         List running VM sessions");
   console.log("  attach       Attach to a running VM session");
@@ -602,6 +606,9 @@ type CommonOptions = {
 
   /** print the native engine's configure payload instead of starting a VM */
   printConfigure?: boolean;
+
+  /** an empty `allowedHosts` allows no host instead of every host (`serve`) */
+  denyUnlistedHosts?: boolean;
 
   /** enable ssh (bash command only) */
   ssh?: boolean;
@@ -1052,7 +1059,11 @@ function buildVmOptions(common: CommonOptions) {
   const djsHooks = common.hooksScript
     ? loadHooksScript(common.hooksScript)
     : undefined;
-  if (common.allowedHosts.length > 0 || common.secrets.length > 0) {
+  if (
+    common.allowedHosts.length > 0 ||
+    common.secrets.length > 0 ||
+    common.denyUnlistedHosts
+  ) {
     const secrets: Record<string, { hosts: string[]; value: string }> = {};
     for (const secret of common.secrets) {
       secrets[secret.name] = { hosts: secret.hosts, value: secret.value };
@@ -1060,7 +1071,9 @@ function buildVmOptions(common: CommonOptions) {
 
     const result = createHttpHooks({
       allowedHosts:
-        common.allowedHosts.length > 0 ? common.allowedHosts : undefined,
+        common.allowedHosts.length > 0 || common.denyUnlistedHosts
+          ? common.allowedHosts
+          : undefined,
       secrets,
       ...(common.secretMarkerEnv !== undefined
         ? { secretMarkerEnv: common.secretMarkerEnv || null }
@@ -1853,6 +1866,363 @@ async function runExec(argv: string[] = process.argv.slice(2)) {
     // VM mode (in-process server)
     await runExecVm(args);
   }
+}
+
+type ServeArgs = {
+  /** configuration file (`-` or absent: stdin) */
+  config?: string;
+  /** file holding the ready line while the VM runs (removed at exit) */
+  stateFile?: string;
+  detach: boolean;
+  /** stderr of a detached serve (absent: discarded) */
+  log?: string;
+  printConfigure: boolean;
+  /** the process `--detach` started (stdio already redirected) */
+  detachedChild: boolean;
+};
+
+const SERVE_DETACHED_CHILD_FLAG = "--detached-child";
+/** Time the guest gets to flush its disks at a stop in `ms` */
+const SERVE_STOP_SYNC_TIMEOUT_MS = 10_000;
+/** Largest serve configuration in `bytes` */
+const SERVE_MAX_CONFIG_BYTES = 1024 * 1024;
+
+function serveUsage() {
+  console.log(
+    "Usage: gondolin serve [--config FILE|-] [--state-file FILE] [--detach [--log FILE]]",
+  );
+  console.log();
+  console.log(
+    "Keep one VM running without a terminal. The configuration is a JSON document",
+  );
+  console.log(
+    "(stdin, or --config FILE). Once the VM runs, serve prints one JSON line",
+  );
+  console.log(
+    '({"session","socket","pid","vmmPid"}) and registers the session:',
+  );
+  console.log(
+    "gondolin exec --sock, gondolin attach and gondolin list reach it. SIGTERM or",
+  );
+  console.log(
+    "SIGINT syncs the guest's disks and stops the VM; SIGHUP is ignored.",
+  );
+  console.log();
+  console.log("Options:");
+  console.log("  --config FILE      Configuration file (- or absent: stdin)");
+  console.log(
+    "  --state-file FILE  Write the ready line to FILE while the VM runs",
+  );
+  console.log(
+    "  --detach           Run in a new session; return once the VM runs",
+  );
+  console.log(
+    "  --log FILE         stderr of the detached serve (default: discarded)",
+  );
+  console.log(
+    "  --print-configure  Print the native configure payload and exit",
+  );
+  console.log("  --help, -h         Show this help");
+  console.log();
+  console.log("Configuration (every key optional):");
+  console.log("  image, vmm, cpus, memory, label");
+  console.log("  rootfs: { mode: cow|readonly|memory, size }");
+  console.log(
+    "  rootDisk: { path, format: raw|qcow2, readOnly }    persistent root disk",
+  );
+  console.log("  mounts: [{ host, guest, readOnly }], memoryMounts: [path]");
+  console.log(
+    "  network: { enabled, allowedHosts, secrets: { NAME: { hosts, value|fromEnv|fromFile } },",
+  );
+  console.log(
+    "             secretMarkerEnv, dns, dnsTrustedServers, disableWebSockets }",
+  );
+  console.log(
+    '  env: ["KEY=VALUE"] or { KEY: VALUE }             default env of every command',
+  );
+  console.log("See docs/cli.md (gondolin serve).");
+}
+
+function parseServeArgs(argv: string[]): ServeArgs {
+  const args: ServeArgs = {
+    detach: false,
+    printConfigure: false,
+    detachedChild: false,
+  };
+  const fail = (message: string): never => {
+    console.error(message);
+    serveUsage();
+    process.exit(1);
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    const value = () => {
+      const v = argv[++i];
+      if (!v) fail(`${arg} requires a value`);
+      return v!;
+    };
+    switch (arg) {
+      case "--config":
+        args.config = value();
+        break;
+      case "--state-file":
+        args.stateFile = value();
+        break;
+      case "--log":
+        args.log = value();
+        break;
+      case "--detach":
+        args.detach = true;
+        break;
+      case "--print-configure":
+        args.printConfigure = true;
+        break;
+      case SERVE_DETACHED_CHILD_FLAG:
+        args.detachedChild = true;
+        break;
+      case "--help":
+      case "-h":
+        serveUsage();
+        process.exit(0);
+      default:
+        fail(`Unknown argument: ${arg}`);
+    }
+  }
+  if (args.log && !args.detach) fail("--log requires --detach");
+  return args;
+}
+
+function readServeConfig(file: string | undefined): string {
+  let bytes: Buffer;
+  if (file === undefined || file === "-") {
+    if (process.stdin.isTTY) {
+      throw new Error(
+        "serve reads its configuration from stdin (or --config FILE); stdin is a terminal",
+      );
+    }
+    bytes = fs.readFileSync(0);
+  } else {
+    bytes = fs.readFileSync(file);
+  }
+  if (bytes.length > SERVE_MAX_CONFIG_BYTES) {
+    throw new Error(
+      `the configuration exceeds ${SERVE_MAX_CONFIG_BYTES} bytes`,
+    );
+  }
+  return bytes.toString("utf8");
+}
+
+/** VM options of a serve configuration (`buildVmOptions` plus what only serve sets) */
+function serveVmOptions(cfg: ServeConfig): Record<string, any> {
+  if (!cfg.networkEnabled && (cfg.secrets.length > 0 || cfg.allowedHosts)) {
+    throw new Error(
+      "network policy (hosts, secrets) needs the network enabled",
+    );
+  }
+  const common: CommonOptions = {
+    mounts: cfg.mounts.map((m) => ({
+      hostPath: m.host,
+      guestPath: m.guest,
+      readonly: m.readOnly,
+    })),
+    memoryMounts: cfg.memoryMounts,
+    allowedHosts: cfg.allowedHosts ?? [],
+    denyUnlistedHosts: cfg.allowedHosts !== undefined,
+    secrets: cfg.secrets,
+    secretMarkerEnv: cfg.secretMarkerEnv,
+    image: cfg.image,
+    vmm: cfg.vmm,
+    rootfsSize: cfg.rootfsSize,
+    disableWebSockets: cfg.disableWebSockets,
+    dnsMode: cfg.dnsMode,
+    dnsTrustedServers: cfg.dnsTrustedServers,
+    tcpHostMappings: {},
+    sshAllowedHosts: [],
+    sshKnownHostsFiles: [],
+    sshCredentials: [],
+  };
+  const options = buildVmOptions(common);
+  if (!cfg.networkEnabled) {
+    // no network device; the hooks above were never built
+    options.httpHooks = undefined;
+    options.env = undefined;
+  }
+  const sandbox: Record<string, unknown> = { ...(options.sandbox ?? {}) };
+  if (!cfg.networkEnabled) sandbox.netEnabled = false;
+  if (cfg.rootDisk) {
+    if (
+      cfg.rootDisk.format &&
+      !["raw", "qcow2"].includes(cfg.rootDisk.format)
+    ) {
+      throw new Error(
+        `invalid root disk format: ${cfg.rootDisk.format} (expected raw or qcow2)`,
+      );
+    }
+    const diskPath = path.resolve(cfg.rootDisk.path);
+    if (!fs.existsSync(diskPath)) {
+      throw new Error(`root disk does not exist: ${cfg.rootDisk.path}`);
+    }
+    sandbox.rootDiskPath = diskPath;
+    if (cfg.rootDisk.format) sandbox.rootDiskFormat = cfg.rootDisk.format;
+    if (cfg.rootDisk.readOnly) sandbox.rootDiskReadOnly = true;
+  }
+  if (Object.keys(sandbox).length > 0) options.sandbox = sandbox;
+  if (cfg.rootfsMode) {
+    if (!["cow", "readonly", "memory"].includes(cfg.rootfsMode)) {
+      throw new Error(
+        `invalid rootfs mode: ${cfg.rootfsMode} (expected cow, readonly or memory)`,
+      );
+    }
+    options.rootfs = { ...(options.rootfs ?? {}), mode: cfg.rootfsMode };
+  }
+  if (cfg.cpus !== undefined) options.cpus = cfg.cpus;
+  if (cfg.memory !== undefined) options.memory = cfg.memory;
+  if (cfg.env.length > 0) {
+    const env: Record<string, string> = { ...(options.env ?? {}) };
+    for (const entry of cfg.env) {
+      const eq = entry.indexOf("=");
+      env[entry.slice(0, eq)] = entry.slice(eq + 1);
+    }
+    options.env = env;
+  }
+  if (cfg.label !== undefined) options.sessionLabel = cfg.label;
+  return options;
+}
+
+/** `--detach`: serve again in a new session; returns once it is ready */
+async function detachServe(args: ServeArgs, doc: string): Promise<number> {
+  const { spawn } = await import("node:child_process");
+  const childArgs = [
+    ...process.execArgv,
+    process.argv[1]!,
+    "serve",
+    "--config",
+    "-",
+    SERVE_DETACHED_CHILD_FLAG,
+  ];
+  if (args.stateFile) {
+    childArgs.push("--state-file", path.resolve(args.stateFile));
+  }
+  const stderr = args.log ? fs.openSync(args.log, "a") : "ignore";
+  const child = spawn(process.execPath, childArgs, {
+    detached: true,
+    stdio: ["pipe", "pipe", stderr],
+  });
+  child.stdin!.end(doc);
+  const line = await new Promise<string | null>((resolve) => {
+    let buffered = "";
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => {
+      buffered += chunk;
+      const nl = buffered.indexOf("\n");
+      if (nl !== -1) resolve(buffered.slice(0, nl));
+    });
+    child.stdout!.on("end", () => resolve(null));
+    child.on("error", () => resolve(null));
+  });
+  if (line === null) {
+    const code = await new Promise<number>((resolve) => {
+      if (child.exitCode !== null) resolve(child.exitCode);
+      else child.on("exit", (c) => resolve(c ?? 1));
+    });
+    console.error(
+      `Error: serve failed to start${args.log ? ` (see ${args.log})` : ""}`,
+    );
+    return code === 0 ? 1 : code;
+  }
+  child.stdout!.destroy();
+  child.unref();
+  process.stdout.write(`${line}\n`);
+  return 0;
+}
+
+async function runServe(argv: string[]) {
+  const args = parseServeArgs(argv);
+  const doc = readServeConfig(args.config);
+  if (args.detach && !args.printConfigure) {
+    process.exit(await detachServe(args, doc));
+  }
+  const cfg = parseServeConfig(doc);
+  const vmOptions = serveVmOptions(cfg);
+  if (args.printConfigure) {
+    try {
+      await printNativeConfigure(vmOptions);
+    } catch (err) {
+      renderCliError(err);
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+  // a terminal or parent going away is no stop; only SIGTERM/SIGINT are
+  process.on("SIGHUP", () => {});
+
+  const vm = await VM.create(vmOptions);
+  let stopping = false;
+  const stateFile = args.stateFile ? path.resolve(args.stateFile) : null;
+  const finish = async (code: number, reason: string, sync: boolean) => {
+    if (stopping) return;
+    stopping = true;
+    console.error(`gondolin serve: ${reason}`);
+    if (sync) {
+      try {
+        const synced = vm.exec([
+          "/bin/sh",
+          "-c",
+          "sync; sync -f / 2>/dev/null; true",
+        ]);
+        await Promise.race([
+          synced,
+          delay(SERVE_STOP_SYNC_TIMEOUT_MS).then(() => {
+            throw new Error("timed out");
+          }),
+        ]);
+      } catch (err) {
+        console.error(
+          `gondolin serve: guest sync failed: ${errorMessage(err)}`,
+        );
+      }
+    }
+    await vm.close().catch(() => {});
+    if (stateFile) fs.rmSync(stateFile, { force: true });
+    process.exit(code);
+  };
+  process.on("SIGTERM", () => void finish(0, "stopping (signal 15)", true));
+  process.on("SIGINT", () => void finish(0, "stopping (signal 2)", true));
+
+  try {
+    await vm.start();
+  } catch (err) {
+    await vm.close().catch(() => {});
+    throw err;
+  }
+  const session = await findSession(vm.id);
+  const line = JSON.stringify({
+    session: vm.id,
+    socket: session?.socketPath ?? null,
+    pid: process.pid,
+    vmmPid: vm.getHostPid(),
+  });
+  if (stateFile) {
+    const tmp = `${stateFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, `${line}\n`);
+    fs.renameSync(tmp, stateFile);
+  }
+  await new Promise<void>((resolve) =>
+    process.stdout.write(`${line}\n`, () => resolve()),
+  );
+  if (args.detachedChild) {
+    // the starting process has the line; serve writes nothing more there
+    process.stdin.destroy();
+    process.stdout.on("error", () => {});
+  }
+  console.error(`gondolin serve: session ${vm.id} running`);
+  // the VM stopping on its own (guest poweroff, VMM crash) ends serve
+  const watch = setInterval(() => {
+    if (!stopping && vm.getHostPid() === null) {
+      clearInterval(watch);
+      void finish(1, "the VM stopped", false);
+    }
+  }, 1000);
 }
 
 type BashArgs = CommonOptions & {
@@ -3812,6 +4182,9 @@ async function main() {
       return;
     case "bash":
       await runBash(args);
+      return;
+    case "serve":
+      await runServe(args);
       return;
     case "list":
       await runList(args);

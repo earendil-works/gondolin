@@ -4,6 +4,7 @@ pub const MAIN: &str = "Usage: gondolin [engine options] <command> [options]
 Commands:
   exec         Run a command via a session IPC socket or in-process VM
   bash         Start an interactive shell session in the VM (bash -> sh fallback)
+  serve        Keep a VM running without a terminal (JSON configuration)
   list         List running VM sessions
   attach       Attach to a running VM session
   snapshot     Snapshot a running VM session
@@ -162,3 +163,30 @@ Commands:
       Ensure a selector is available locally via the builtin registry
 
 Building images (`gondolin build`) needs the Node CLI: npx @earendil-works/gondolin build";
+
+pub const SERVE: &str =
+    "Usage: gondolin serve [--config FILE|-] [--state-file FILE] [--detach [--log FILE]]
+
+Keep one VM running without a terminal. The configuration is a JSON document
+(stdin, or --config FILE). Once the VM runs, serve prints one JSON line
+({\"session\",\"socket\",\"pid\",\"vmmPid\"}) and registers the session:
+gondolin exec --sock, gondolin attach and gondolin list reach it. SIGTERM or
+SIGINT syncs the guest's disks and stops the VM; SIGHUP is ignored.
+
+Options:
+  --config FILE      Configuration file (- or absent: stdin)
+  --state-file FILE  Write the ready line to FILE while the VM runs
+  --detach           Run in a new session; return once the VM runs
+  --log FILE         stderr of the detached serve (default: discarded)
+  --print-configure  Print the native configure payload and exit
+  --help, -h         Show this help
+
+Configuration (every key optional):
+  image, vmm, cpus, memory, label
+  rootfs: { mode: cow|readonly|memory, size }
+  rootDisk: { path, format: raw|qcow2, readOnly }    persistent root disk
+  mounts: [{ host, guest, readOnly }], memoryMounts: [path]
+  network: { enabled, allowedHosts, secrets: { NAME: { hosts, value|fromEnv|fromFile } },
+             secretMarkerEnv, dns, dnsTrustedServers, disableWebSockets }
+  env: [\"KEY=VALUE\"] or { KEY: VALUE }             default env of every command
+See docs/cli.md (gondolin serve).";

@@ -7,6 +7,7 @@ pub mod bash;
 pub mod exec;
 pub mod image;
 pub mod list;
+pub mod serve;
 pub mod snapshot;
 pub mod tty;
 pub mod usage;
@@ -91,6 +92,7 @@ pub async fn run(mut args: Vec<String>) -> i32 {
     match command.as_str() {
         "exec" => exec::run(rest).await,
         "bash" => bash::run(rest).await,
+        "serve" => serve::run(rest).await,
         "list" => list::run(rest).await,
         "attach" => attach::run(rest).await,
         "snapshot" => snapshot::run(rest).await,

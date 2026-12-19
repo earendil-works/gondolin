@@ -1,0 +1,317 @@
+/**
+ * `gondolin serve` configuration: the JSON document both CLIs read (stdin or
+ * `--config FILE`). Mirrors `native/crates/gondolin-cli/src/commands/serve.rs`;
+ * unknown keys are refused so a misspelt policy never passes silently.
+ */
+
+import fs from "node:fs";
+
+/** A host directory mounted into the guest */
+export type ServeMount = {
+  /** host directory */
+  host: string;
+  /** absolute guest path */
+  guest: string;
+  readOnly: boolean;
+};
+
+/** A secret injected by the host for its hosts only */
+export type ServeSecret = {
+  name: string;
+  /** resolved secret value (`value`, `fromEnv` or `fromFile`) */
+  value: string;
+  hosts: string[];
+};
+
+/** The parsed configuration (every field optional in the document) */
+export type ServeConfig = {
+  image?: string;
+  vmm?: "qemu" | "krun" | "firecracker";
+  cpus?: number;
+  /** qemu-style size (`512M`, `2G`) */
+  memory?: string;
+  rootfsMode?: "cow" | "readonly" | "memory";
+  /** minimum root disk size (`4G`) */
+  rootfsSize?: string;
+  /** persistent root disk attached as is */
+  rootDisk?: { path: string; format?: "raw" | "qcow2"; readOnly: boolean };
+  mounts: ServeMount[];
+  memoryMounts: string[];
+  /** `false`: no network device at all */
+  networkEnabled: boolean;
+  /** absent: every host; given (even empty): only these hosts */
+  allowedHosts?: string[];
+  secrets: ServeSecret[];
+  secretMarkerEnv?: string;
+  dnsMode?: "synthetic" | "trusted" | "open";
+  dnsTrustedServers: string[];
+  disableWebSockets: boolean;
+  /** default environment of every command (`KEY=VALUE`) */
+  env: string[];
+  /** session label shown by `gondolin list` */
+  label?: string;
+};
+
+function invalid(path: string, what: string): Error {
+  return new Error(`invalid serve configuration: ${path} ${what}`);
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Entries of the object at `path` without nulls, refusing unknown keys */
+function entries(
+  v: unknown,
+  path: string,
+  known: string[],
+): Array<[string, unknown]> {
+  if (!isObject(v)) throw invalid(path, "must be an object");
+  const out: Array<[string, unknown]> = [];
+  for (const [key, value] of Object.entries(v)) {
+    if (!known.includes(key)) {
+      throw invalid(`${path}.${key}`, "is not a known setting");
+    }
+    if (value !== null && value !== undefined) out.push([key, value]);
+  }
+  return out;
+}
+
+function text(v: unknown, path: string): string {
+  if (typeof v !== "string") throw invalid(path, "must be a string");
+  return v;
+}
+
+function flag(v: unknown, path: string): boolean {
+  if (typeof v !== "boolean") throw invalid(path, "must be true or false");
+  return v;
+}
+
+function texts(v: unknown, path: string): string[] {
+  if (!Array.isArray(v)) throw invalid(path, "must be a list of strings");
+  return v.map((e, i) => text(e, `${path}[${i}]`));
+}
+
+function envList(v: unknown, path: string): string[] {
+  let list: string[];
+  if (Array.isArray(v)) {
+    list = texts(v, path);
+  } else if (isObject(v)) {
+    list = Object.entries(v).map(
+      ([key, value]) => `${key}=${text(value, `${path}.${key}`)}`,
+    );
+  } else {
+    throw invalid(path, "must be a list or an object");
+  }
+  for (const entry of list) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) {
+      throw invalid(
+        path,
+        `has an entry without KEY=: ${JSON.stringify(entry)}`,
+      );
+    }
+  }
+  return list;
+}
+
+function parseSecret(
+  name: string,
+  v: unknown,
+  path: string,
+  hostEnv: (name: string) => string | undefined,
+): ServeSecret {
+  let hosts: string[] = [];
+  const sources: Array<[string, string, string]> = [];
+  for (const [key, value] of entries(v, path, [
+    "hosts",
+    "value",
+    "fromEnv",
+    "fromFile",
+  ])) {
+    const p = `${path}.${key}`;
+    if (key === "hosts") hosts = texts(value, p);
+    else sources.push([key, text(value, p), p]);
+  }
+  if (sources.length !== 1) {
+    throw invalid(path, "needs exactly one of value, fromEnv and fromFile");
+  }
+  if (hosts.length === 0) {
+    throw invalid(`${path}.hosts`, "must name at least one host");
+  }
+  const [kind, given, p] = sources[0]!;
+  let value: string;
+  if (kind === "value") {
+    value = given;
+  } else if (kind === "fromEnv") {
+    const found = hostEnv(given);
+    if (found === undefined) {
+      throw invalid(p, `names an unset variable: ${given}`);
+    }
+    value = found;
+  } else {
+    try {
+      value = fs.readFileSync(given, "utf8").replace(/[\r\n]+$/, "");
+    } catch (err) {
+      throw invalid(p, `cannot be read (${given}): ${(err as Error).message}`);
+    }
+  }
+  return { name, value, hosts };
+}
+
+/** Parses a serve configuration document */
+export function parseServeConfig(
+  doc: string,
+  hostEnv: (name: string) => string | undefined = (name) => process.env[name],
+): ServeConfig {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(doc);
+  } catch (err) {
+    throw new Error(
+      `invalid serve configuration: not JSON: ${(err as Error).message}`,
+    );
+  }
+  const cfg: ServeConfig = {
+    mounts: [],
+    memoryMounts: [],
+    networkEnabled: true,
+    secrets: [],
+    dnsTrustedServers: [],
+    disableWebSockets: false,
+    env: [],
+  };
+  const top = [
+    "image",
+    "vmm",
+    "cpus",
+    "memory",
+    "rootfs",
+    "rootDisk",
+    "mounts",
+    "memoryMounts",
+    "network",
+    "env",
+    "label",
+  ];
+  for (const [key, v] of entries(parsed, "config", top)) {
+    switch (key) {
+      case "image":
+        cfg.image = text(v, key);
+        break;
+      case "vmm":
+        cfg.vmm = text(v, key) as ServeConfig["vmm"];
+        break;
+      case "cpus":
+        if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 255) {
+          throw invalid(key, "must be a whole number from 1 to 255");
+        }
+        cfg.cpus = v as number;
+        break;
+      case "memory":
+        cfg.memory = text(v, key);
+        break;
+      case "rootfs":
+        for (const [k, value] of entries(v, key, ["mode", "size"])) {
+          if (k === "mode") {
+            cfg.rootfsMode = text(
+              value,
+              "rootfs.mode",
+            ) as ServeConfig["rootfsMode"];
+          } else {
+            cfg.rootfsSize = text(value, "rootfs.size");
+          }
+        }
+        break;
+      case "rootDisk": {
+        const disk: NonNullable<ServeConfig["rootDisk"]> = {
+          path: "",
+          readOnly: false,
+        };
+        for (const [k, value] of entries(v, key, [
+          "path",
+          "format",
+          "readOnly",
+        ])) {
+          if (k === "path") disk.path = text(value, "rootDisk.path");
+          else if (k === "format") {
+            disk.format = text(value, "rootDisk.format") as "raw" | "qcow2";
+          } else disk.readOnly = flag(value, "rootDisk.readOnly");
+        }
+        if (!disk.path) throw invalid("rootDisk.path", "is required");
+        cfg.rootDisk = disk;
+        break;
+      }
+      case "mounts": {
+        if (!Array.isArray(v)) throw invalid(key, "must be a list");
+        v.forEach((m, i) => {
+          const path = `mounts[${i}]`;
+          const mount: ServeMount = { host: "", guest: "", readOnly: false };
+          for (const [k, value] of entries(m, path, [
+            "host",
+            "guest",
+            "readOnly",
+          ])) {
+            if (k === "host") mount.host = text(value, `${path}.host`);
+            else if (k === "guest") mount.guest = text(value, `${path}.guest`);
+            else mount.readOnly = flag(value, `${path}.readOnly`);
+          }
+          if (!mount.host || !mount.guest) {
+            throw invalid(path, "needs host and guest");
+          }
+          cfg.mounts.push(mount);
+        });
+        break;
+      }
+      case "memoryMounts":
+        cfg.memoryMounts = texts(v, key);
+        break;
+      case "network":
+        for (const [k, value] of entries(v, key, [
+          "enabled",
+          "allowedHosts",
+          "secrets",
+          "secretMarkerEnv",
+          "dns",
+          "dnsTrustedServers",
+          "disableWebSockets",
+        ])) {
+          const path = `network.${k}`;
+          switch (k) {
+            case "enabled":
+              cfg.networkEnabled = flag(value, path);
+              break;
+            case "allowedHosts":
+              cfg.allowedHosts = texts(value, path);
+              break;
+            case "secrets":
+              if (!isObject(value)) throw invalid(path, "must be an object");
+              for (const [name, secret] of Object.entries(value)) {
+                cfg.secrets.push(
+                  parseSecret(name, secret, `${path}.${name}`, hostEnv),
+                );
+              }
+              break;
+            case "secretMarkerEnv":
+              cfg.secretMarkerEnv = text(value, path);
+              break;
+            case "dns":
+              cfg.dnsMode = text(value, path) as ServeConfig["dnsMode"];
+              break;
+            case "dnsTrustedServers":
+              cfg.dnsTrustedServers = texts(value, path);
+              break;
+            default:
+              cfg.disableWebSockets = flag(value, path);
+          }
+        }
+        break;
+      case "env":
+        cfg.env = envList(v, key);
+        break;
+      default:
+        cfg.label = text(v, key);
+    }
+  }
+  return cfg;
+}
