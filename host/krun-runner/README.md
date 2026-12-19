@@ -88,7 +88,11 @@ files change.
 - `gondolin-krun-runner --config <path>`: boot a VM from a JSON config
   (`KrunRunnerConfig` in `native/crates/gondolind/src/krun.rs`); unknown fields
   are ignored.
-- `--version`: `gondolin-krun-runner X.Y.Z`.
+- `--config-no-tsi <path>`: the same; `gondolind` uses it for VMs without a
+  network device, because runners without `no-tsi` refuse the argument and
+  so can never boot such a VM with TSI.
+- `--version`: `gondolin-krun-runner X.Y.Z` (0.3.0 since `no-tsi`; the runner
+  packages up to 0.15.0 report 0.2.0).
 - `--capabilities`: optional features, one per line; hosts check them before
   using the matching config fields. `virtiofs-socket`:
   `virtioFsDeviceSocketPath` / `virtioFsDeviceTag`. `no-tsi`: the VM gets no

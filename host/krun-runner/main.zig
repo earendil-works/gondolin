@@ -77,7 +77,7 @@ fn mainInner(init: std.process.Init) !void {
 
 fn parseArgs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !CliConfig {
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
-        try std.Io.File.stdout().writeStreamingAll(io, "gondolin-krun-runner 0.2.0\n");
+        try std.Io.File.stdout().writeStreamingAll(io, "gondolin-krun-runner 0.3.0\n");
         std.process.exit(0);
     }
 
@@ -90,12 +90,16 @@ fn parseArgs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u
     }
 
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
-        try std.Io.File.stdout().writeStreamingAll(io, "usage: gondolin-krun-runner --config <path>\n");
+        try std.Io.File.stdout().writeStreamingAll(io, "usage: gondolin-krun-runner --config|--config-no-tsi <path>\n");
         std.process.exit(0);
     }
 
-    if (args.len != 3 or !std.mem.eql(u8, args[1], "--config")) {
-        try std.Io.File.stderr().writeStreamingAll(io, "usage: gondolin-krun-runner --config <path>\n");
+    // `--config-no-tsi`: the host's mark of a VM without a network device;
+    // runners before `no-tsi` refuse it here, so they can never boot one
+    // (this runner disables the implicit vsock for both)
+    const config_flag = if (args.len == 3) args[1] else "";
+    if (!std.mem.eql(u8, config_flag, "--config") and !std.mem.eql(u8, config_flag, "--config-no-tsi")) {
+        try std.Io.File.stderr().writeStreamingAll(io, "usage: gondolin-krun-runner --config|--config-no-tsi <path>\n");
         return error.InvalidArguments;
     }
 
