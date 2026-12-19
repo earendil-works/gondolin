@@ -28,6 +28,10 @@
     "gondolin:0.14.0": {
       "aarch64": "0c18cdcb-2c27-5f0b-9c53-d65b2c71b2f5",
       "x86_64": "70b1086e-1a5b-55b8-a619-cb5169bd0372"
+    },
+    "gondolin:0.15.0": {
+      "aarch64": "e7f65353-c9b0-52ef-8180-0320a387be3b",
+      "x86_64": "0b6e47c7-32a4-5e76-99ad-06236ca3a760"
     }
   },
   "builds": {
@@ -78,6 +82,22 @@
       "target": "x86_64-linux-musl",
       "url": "https://github.com/earendil-works/gondolin/releases/download/sandbox-helpers--0.14.0/gondolin-sandbox-helpers-0.14.0-x86_64.tar.gz",
       "sha256": "9921563c3da80b7fe746efbb73e23559d35eb9203c686c34054eeb7bd92ce8b9"
+    },
+    "e7f65353-c9b0-52ef-8180-0320a387be3b": {
+      "arch": "aarch64",
+      "gondolinVersion": "0.15.0",
+      "zigVersion": "0.17.0",
+      "target": "aarch64-linux-musl",
+      "url": "https://github.com/earendil-works/gondolin/releases/download/sandbox-helpers--0.15.0/gondolin-sandbox-helpers-0.15.0-aarch64.tar.gz",
+      "sha256": "7d13d500965edc6a0cd515830ba46e76db663da2884a785bf0dc1c1144d48152"
+    },
+    "0b6e47c7-32a4-5e76-99ad-06236ca3a760": {
+      "arch": "x86_64",
+      "gondolinVersion": "0.15.0",
+      "zigVersion": "0.17.0",
+      "target": "x86_64-linux-musl",
+      "url": "https://github.com/earendil-works/gondolin/releases/download/sandbox-helpers--0.15.0/gondolin-sandbox-helpers-0.15.0-x86_64.tar.gz",
+      "sha256": "0c9f730566930a1f6a082922ab968999bcb5a2165570a8a6a9adf6a15039bb19"
     }
   }
 }
