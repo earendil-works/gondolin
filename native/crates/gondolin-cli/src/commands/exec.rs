@@ -146,29 +146,44 @@ async fn send(
     crate::registry::write_client_frame(writer, msg).await.map_err(|e| e.to_string())
 }
 
-/// This process's stdin in chunks (`None`: end of input), read on a thread.
-fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<Option<Vec<u8>>> {
+/// What the stdin thread read.
+enum StdinRead {
+    Data(Vec<u8>),
+    Eof,
+    Failed(String),
+}
+
+/// This process's stdin in chunks, read on a thread.
+fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<StdinRead> {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     std::thread::spawn(move || {
         use std::io::Read;
-        let mut stdin = std::io::stdin().lock();
+        use std::os::fd::FromRawFd;
+        // fd 0 itself: std's stdin reports EBADF as an empty input
+        // SAFETY: fd 0 stays open for the process; ManuallyDrop never closes it
+        let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
         let mut buf = vec![0u8; STDIN_CHUNK_BYTES];
         loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.blocking_send(None);
-                    return;
-                }
-                Ok(n) => {
-                    if tx.blocking_send(Some(buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
+            let item = match stdin.read(&mut buf) {
+                Ok(0) => StdinRead::Eof,
+                Ok(n) => StdinRead::Data(buf[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => StdinRead::Failed(e.to_string()),
+            };
+            let last = !matches!(item, StdinRead::Data(_));
+            if tx.blocking_send(item).is_err() || last {
+                return;
             }
         }
     });
     rx
 }
+
+/// Time `exec --sock --stdin` waits for the session's first `stdin_ack` once
+/// it has sent [`STDIN_HIGH_WATER_BYTES`]: session owners before 0.15.0 never
+/// acknowledge stdin, while a current one acknowledges what reached the
+/// guest's pipe even when the command does not read
+const FIRST_STDIN_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Socket mode. The session kills a command whose client disconnects, so
 /// this process exiting (or being killed) also stops the command and what it
@@ -218,6 +233,7 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
         }
         // stdin handed to the session and not acknowledged yet, in `bytes`
         let mut stdin_pending: u64 = 0;
+        let mut acked_any = false;
         loop {
             let reading = stdin.is_some() && stdin_pending < STDIN_HIGH_WATER_BYTES;
             let next = if reading {
@@ -225,15 +241,25 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                 match select2(messages.recv(), rx.recv()).await {
                     Either::Left(m) => m.unwrap_or(Ok(None)),
                     Either::Right(chunk) => {
-                        let out = match chunk.flatten() {
-                            Some(data) => {
+                        let out = match chunk {
+                            Some(StdinRead::Data(data)) => {
                                 stdin_pending += data.len() as u64;
                                 let data = gondolin_wire::base64::encode(&data);
                                 gondolin_wire::value!({ "type": "stdin", "id": command.id, "data": data })
                             }
-                            None => {
+                            Some(StdinRead::Eof) => {
                                 stdin = None;
                                 gondolin_wire::value!({ "type": "stdin", "id": command.id, "eof": true })
+                            }
+                            failed => {
+                                // never pass a truncated input off as complete:
+                                // leaving hangs the command up
+                                let e = match failed {
+                                    Some(StdinRead::Failed(e)) => e,
+                                    _ => "the reader stopped".into(),
+                                };
+                                eprintln!("cannot read stdin: {e}");
+                                return if exit_code == 0 { 1 } else { exit_code };
                             }
                         };
                         if let Err(e) = send(&mut writer, &out).await {
@@ -241,6 +267,16 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                             return if exit_code == 0 { 1 } else { exit_code };
                         }
                         continue;
+                    }
+                }
+            } else if stdin.is_some() && !acked_any {
+                match tokio::time::timeout(FIRST_STDIN_ACK_TIMEOUT, messages.recv()).await {
+                    Ok(m) => m.unwrap_or(Ok(None)),
+                    Err(_) => {
+                        eprintln!(
+                            "error: the session acknowledges no stdin (its owner predates Gondolin 0.15.0); --stdin needs a newer session owner"
+                        );
+                        return if exit_code == 0 { 1 } else { exit_code };
                     }
                 }
             } else {
@@ -265,6 +301,7 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                 Ok(Some(ServerMessage::Json(v))) => match v["type"].as_str() {
                     Some("stdin_ack") if v["id"].as_u64() == Some(command.id.into()) => {
                         let acked = v["bytes"].as_u64().unwrap_or(0);
+                        acked_any = true;
                         stdin_pending = stdin_pending.saturating_sub(acked);
                     }
                     Some("exec_response") if v["id"].as_u64() == Some(command.id.into()) => {

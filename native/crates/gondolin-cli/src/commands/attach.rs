@@ -147,7 +147,7 @@ pub async fn run(argv: Vec<String>) -> i32 {
                     }
                     Some(Input::Escape) => {
                         raw.restore();
-                        eprintln!("\n[gondolin] detached (Ctrl-])");
+                        eprintln!("\n[gondolin] left the session (Ctrl-]); the command is hung up");
                         break 130;
                     }
                     Some(Input::Eof) | None => {

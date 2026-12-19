@@ -120,7 +120,7 @@ Options:
 pub const ATTACH: &str = "Usage: gondolin attach <SESSION_ID> [options] [-- COMMAND [ARGS...]]
 
 Attach to an already-running VM and run an interactive command.
-Press Ctrl-] to detach locally.
+Press Ctrl-] to leave: the attached command is hung up, the VM keeps running.
 
 Options:
   --cwd PATH      Working directory for the command

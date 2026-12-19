@@ -414,7 +414,9 @@ function attachUsage() {
   console.log(
     "Attach to an already-running VM and run an interactive command.",
   );
-  console.log("Press Ctrl-] to detach locally.");
+  console.log(
+    "Press Ctrl-] to leave: the attached command is hung up, the VM keeps running.",
+  );
   console.log();
   console.log("Options:");
   console.log("  --cwd PATH      Working directory for the command");
@@ -1620,8 +1622,14 @@ async function runExecVm(args: ExecArgs) {
 }
 
 const EXEC_OUTPUT_WINDOW_BYTES = 1024 * 1024;
-/** stdin message size of `exec --sock --stdin` in `bytes` */
+/** stdin message size of `exec --sock --stdin` in `bytes` (the session splits it by its own limit) */
 const STDIN_CHUNK_BYTES = 64 * 1024;
+/**
+ * Time `exec --sock --stdin` waits for the session's first `stdin_ack` once
+ * 1 MiB is unacknowledged, in `ms`: owners before 0.15.0 never acknowledge,
+ * a current one acknowledges what reached the guest even if nobody reads it
+ */
+const FIRST_STDIN_ACK_TIMEOUT_MS = 10_000;
 
 function runExecSocket(args: ExecArgs, sockPath: string) {
   // The session socket uses the 5-byte framed JSON/binary IPC protocol, not virtio CBOR.
@@ -1634,11 +1642,16 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
   // stdin handed to the session and not yet acknowledged, in `bytes`
   let stdinPending = 0;
   let stdinPaused = false;
+  let stdinAcked = false;
+  // fires when a session never acknowledges stdin (owners before 0.15.0)
+  let firstAckTimer: NodeJS.Timeout | null = null;
 
   const stopStdin = () => {
     if (!args.stdin) return;
+    if (firstAckTimer) clearTimeout(firstAckTimer);
     process.stdin.off("data", onStdinData);
     process.stdin.off("end", onStdinEnd);
+    process.stdin.off("error", onStdinError);
     // nothing more to forward; a pending read must not keep this process up
     process.stdin.destroy();
   };
@@ -1657,7 +1670,21 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
     if (stdinPending >= STDIN_HIGH_WATER_BYTES && !stdinPaused) {
       stdinPaused = true;
       process.stdin.pause();
+      if (!stdinAcked && !firstAckTimer) {
+        firstAckTimer = setTimeout(() => {
+          console.error(
+            "error: the session acknowledges no stdin (its owner predates Gondolin 0.15.0); --stdin needs a newer session owner",
+          );
+          finish(1);
+        }, FIRST_STDIN_ACK_TIMEOUT_MS);
+      }
     }
+  };
+
+  // never pass a truncated input off as complete: leaving hangs the command up
+  const onStdinError = (err: Error) => {
+    console.error(`cannot read stdin: ${err.message}`);
+    finish(1);
   };
 
   const onStdinEnd = () => {
@@ -1696,6 +1723,7 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
     if (args.stdin) {
       process.stdin.on("data", onStdinData);
       process.stdin.on("end", onStdinEnd);
+      process.stdin.on("error", onStdinError);
       process.stdin.resume();
     }
   };
@@ -1710,6 +1738,11 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
       if (message.type === "stdin_ack") {
         if (message.id !== inflightId) return;
         stdinPending = Math.max(0, stdinPending - (Number(message.bytes) || 0));
+        stdinAcked = true;
+        if (firstAckTimer) {
+          clearTimeout(firstAckTimer);
+          firstAckTimer = null;
+        }
         if (stdinPaused && stdinPending < STDIN_HIGH_WATER_BYTES) {
           stdinPaused = false;
           process.stdin.resume();
@@ -2625,6 +2658,9 @@ async function runAttach(argv: string[]) {
     ]);
 
     if (raced.type === "escape") {
+      process.stderr.write(
+        "\n[gondolin] left the session (Ctrl-]); the command is hung up\n",
+      );
       exitCode = 130;
     } else {
       if (raced.result.signal !== undefined) {
