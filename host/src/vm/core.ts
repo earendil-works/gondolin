@@ -1499,6 +1499,7 @@ fi
           return server.connect(onMessage, onClose);
         },
         {
+          maxStdinBytes: this.resolvedSandboxOptions.maxStdinBytes,
           onSnapshot: async (message) => {
             const checkpoint = await this.checkpointInternal(message.path, {
               keepSessionIpc: true,

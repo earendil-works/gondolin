@@ -305,7 +305,43 @@ type SessionSnapshotResult = {
   onResponseQueued?: () => void | Promise<void>;
 };
 
+/** Whether `signal` is a Linux signal number `exec_signal` accepts */
+function isValidSignal(signal: unknown): boolean {
+  return (
+    Number.isInteger(signal) &&
+    (signal as number) >= 1 &&
+    (signal as number) <= 64
+  );
+}
+
+/**
+ * `message` as stdin messages of at most `limit` data bytes each (the eof
+ * flag on the last); unchanged without a limit or when it fits.
+ */
+export function splitStdin(
+  message: StdinCommandMessage,
+  limit: number | undefined,
+): StdinCommandMessage[] {
+  if (!limit || limit <= 0 || typeof message.data !== "string")
+    return [message];
+  const data = Buffer.from(message.data, "base64");
+  if (data.length <= limit) return [message];
+  const parts: StdinCommandMessage[] = [];
+  for (let off = 0; off < data.length; off += limit) {
+    const last = off + limit >= data.length;
+    parts.push({
+      type: "stdin",
+      id: message.id,
+      data: data.subarray(off, off + limit).toString("base64"),
+      ...(last && message.eof ? { eof: true } : {}),
+    });
+  }
+  return parts;
+}
+
 type SessionIpcServerHandlers = {
+  /** the session's stdin chunk limit in `bytes` (`maxStdinBytes`): larger client messages are split */
+  maxStdinBytes?: number;
   /** create a VM checkpoint for a running session */
   onSnapshot?: (
     message: SnapshotCommandMessage,
@@ -579,10 +615,30 @@ export class SessionIpcServer {
         return;
       }
 
+      if (message.type === "exec_signal" && !isValidSignal(message.signal)) {
+        // answered here: the daemon's refusal would read as the command's
+        // end and drop the id while the command runs on
+        sendError(
+          socket,
+          "invalid_request",
+          "exec_signal requires a signal number between 1 and 64",
+          message.id,
+        );
+        return;
+      }
+
       const conn = ensureConnection();
       if (!conn) return;
 
       try {
+        if (message.type === "stdin") {
+          // the session's stdin chunk limit: one oversized message becomes
+          // several (clients cannot learn the limit)
+          for (const part of splitStdin(message, this.handlers.maxStdinBytes)) {
+            conn.send({ ...part, id: internalId });
+          }
+          return;
+        }
         conn.send({ ...message, id: internalId } as ClientMessage);
       } catch (err) {
         const detail = errorMessage(err);

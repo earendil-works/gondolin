@@ -54,6 +54,9 @@ impl Session {
                 next_client,
                 snapshot: Some(snapshot),
                 snapshot_done: done_tx,
+                max_stdin_bytes: vm.prepared.configure["limits"]["max_stdin_bytes"]
+                    .as_u64()
+                    .map_or(64 * 1024, |n| n as usize),
             },
         );
         // like the Node CLI, a session without IPC still runs (it just

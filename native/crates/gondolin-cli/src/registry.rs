@@ -308,6 +308,19 @@ pub struct IpcContext {
     pub snapshot: Option<SnapshotFn>,
     /// notified after a snapshot response was written (stop the session)
     pub snapshot_done: mpsc::UnboundedSender<()>,
+    /// the session's stdin chunk limit in `bytes` (`max_stdin_bytes`):
+    /// larger client messages are split
+    pub max_stdin_bytes: usize,
+}
+
+/// `data` in chunks of at most `limit` bytes, each with whether it is the
+/// last (one empty chunk for empty data).
+pub fn stdin_chunks(data: &[u8], limit: usize) -> Vec<(&[u8], bool)> {
+    if data.len() <= limit || limit == 0 {
+        return vec![(data, true)];
+    }
+    let n = data.len().div_ceil(limit);
+    data.chunks(limit).enumerate().map(|(i, c)| (c, i + 1 == n)).collect()
 }
 
 impl IpcServer {
@@ -516,19 +529,42 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     send_json(error_json("unknown_id", "request id not found", ext_id));
                     continue;
                 };
+                if t == "exec_signal"
+                    && !msg["signal"].as_u64().is_some_and(|s| (1..=64).contains(&s))
+                {
+                    // answered here: the daemon's refusal would read as the
+                    // command's end and drop the id while the command runs on
+                    send_json(error_json(
+                        "invalid_request",
+                        "exec_signal requires a signal number between 1 and 64",
+                        ext_id,
+                    ));
+                    continue;
+                }
                 let mut payload = msg.clone();
                 {
                     let obj = &mut payload;
                     obj.remove("type");
                     obj.insert("id", internal);
                     obj.insert("client", c);
-                    // stdin data is base64 over IPC, bytes for the daemon
-                    if t == "stdin"
-                        && let Some(Json::Text(data)) = obj.get("data")
-                    {
-                        let bytes = gondolin_wire::base64::decode(data).unwrap_or_default();
-                        obj.insert("data", crate::configure::b64(&bytes));
+                }
+                if t == "stdin" {
+                    // stdin data is base64 over IPC, bytes for the daemon, in
+                    // chunks of the session's limit (clients cannot learn it)
+                    let bytes = match msg.get("data") {
+                        Some(Json::Text(data)) => {
+                            gondolin_wire::base64::decode(data).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let eof = msg["eof"].as_bool().unwrap_or(false);
+                    for (data, last) in stdin_chunks(&bytes, ctx.max_stdin_bytes) {
+                        let mut part = payload.clone();
+                        part.insert("data", crate::configure::b64(data));
+                        part.insert("eof", eof && last);
+                        ctx.engine.send(t, &crate::configure::json_to_cbor(&part)).await;
                     }
+                    continue;
                 }
                 ctx.engine.send(t, &crate::configure::json_to_cbor(&payload)).await;
             }
@@ -702,6 +738,16 @@ mod tests {
         assert_eq!(
             s,
             r#"{"id":"x","pid":1,"socketPath":"/s","createdAt":"2024-01-01T00:00:00.000Z"}"#
+        );
+    }
+
+    #[test]
+    fn stdin_is_split_by_the_session_limit() {
+        assert_eq!(stdin_chunks(b"abc", 4), vec![(&b"abc"[..], true)]);
+        assert_eq!(stdin_chunks(b"", 4), vec![(&b""[..], true)]);
+        assert_eq!(
+            stdin_chunks(b"abcdefghij", 4),
+            vec![(&b"abcd"[..], false), (&b"efgh"[..], false), (&b"ij"[..], true)]
         );
     }
 
