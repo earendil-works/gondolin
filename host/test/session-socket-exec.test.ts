@@ -1,18 +1,27 @@
 /**
  * Commands run through a session's IPC socket (`gondolin exec --sock`,
  * `gondolin attach`, programs speaking the socket protocol) live as long as
- * their client: a client that disconnects takes its command and what the
- * command started along, `exec_signal` reaches the command, and
- * `exec --sock --stdin` streams stdin.
+ * their client: a client that disconnects hangs its commands up (stdin
+ * closed, SIGHUP to their process groups, SIGKILL after a short grace), so
+ * cleanup handlers and shells end what they started; `exec_signal` reaches
+ * the command, even right after it started; and `exec --sock --stdin`
+ * streams stdin. Each test runs against a session owned by the SDK and,
+ * when the static CLI is built, by the static CLI (its own IPC server).
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { decodeOutputFrame } from "../src/sandbox/control-protocol.ts";
-import { connectToSession, findSession } from "../src/session-registry.ts";
+import {
+  connectToSession,
+  findSession,
+  listSessions,
+} from "../src/session-registry.ts";
 import { VM } from "../src/vm/core.ts";
 import { resolveNativeCli } from "./helpers/native-cli.ts";
 import { scheduleForceExit, shouldSkipVmTests } from "./helpers/vm-fixture.ts";
@@ -22,186 +31,412 @@ const skip = shouldSkipVmTests()
   : false;
 const timeout = Number(process.env.WS_TIMEOUT ?? 120000);
 const hostDir = path.join(import.meta.dirname, "..");
+const nativeCli = resolveNativeCli();
 
 test.after(() => scheduleForceExit());
 
-let shared: { vm: VM; socketPath: string } | null = null;
+type Owner = {
+  socketPath: string;
+  /** reads a guest file through the session's file API, if it has one */
+  readFile?: (file: string) => Promise<string>;
+  close: () => Promise<void>;
+};
 
-async function sessionVm(): Promise<{ vm: VM; socketPath: string }> {
-  if (shared) return shared;
-  const vm = await VM.create();
+const owners = new Map<string, Promise<Owner>>();
+
+/** A session owned by the SDK (with a small stdin chunk limit) */
+async function sdkOwner(): Promise<Owner> {
+  const vm = await VM.create({ sandbox: { maxStdinBytes: 16 * 1024 } });
   await vm.start();
   const session = await findSession(vm.id);
   assert.ok(session?.socketPath, "the VM registered no session socket");
-  shared = { vm, socketPath: session.socketPath };
-  return shared;
+  return {
+    socketPath: session.socketPath,
+    readFile: async (file) =>
+      String(await vm.fs.readFile(file, { encoding: "utf8" })),
+    close: () => vm.close(),
+  };
+}
+
+/** A session owned by the static CLI (`gondolin exec -- sleep`) */
+async function staticOwner(): Promise<Owner> {
+  const child: ChildProcess = spawn(
+    nativeCli!,
+    ["exec", "--", "sleep", "3600"],
+    { stdio: ["ignore", "ignore", "inherit"] },
+  );
+  for (let i = 0; i < 600; i++) {
+    const s = (await listSessions()).find(
+      (x) => x.pid === child.pid && x.alive,
+    );
+    if (s) {
+      return {
+        socketPath: s.socketPath,
+        close: async () => {
+          child.kill("SIGTERM");
+          await new Promise((resolve) => child.once("exit", resolve));
+        },
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  child.kill("SIGKILL");
+  throw new Error("the static CLI registered no session");
+}
+
+function owner(name: string): Promise<Owner> {
+  let o = owners.get(name);
+  if (!o) {
+    o = name === "sdk" ? sdkOwner() : staticOwner();
+    owners.set(name, o);
+  }
+  return o;
 }
 
 test.after(async () => {
-  await shared?.vm.close();
+  for (const o of owners.values()) await (await o).close();
 });
 
-/** Number of guest processes whose command line starts with `prefix` */
-async function count(vm: VM, prefix: string): Promise<number> {
-  const r = await vm.exec([
-    "/bin/sh",
-    "-c",
-    `ps -o args | grep -c '^${prefix}' || true`,
-  ]);
-  return Number(String(r.stdout).trim());
-}
-
-async function waitForCount(
-  vm: VM,
-  prefix: string,
-  want: number,
-): Promise<number> {
-  let n = -1;
-  for (let i = 0; i < 100; i++) {
-    n = await count(vm, prefix);
-    if (n === want) return n;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  return n;
-}
-
+type Response = { exit_code: number; signal?: number };
 type Client = ReturnType<typeof connectToSession> & {
-  responses: Map<number, { exit_code: number; signal?: number }>;
-  output: string;
-  waitResponse: (id: number) => Promise<{ exit_code: number; signal?: number }>;
+  output: () => string;
+  errors: Array<{ code: string; id?: number }>;
+  waitResponse: (id: number, ms?: number) => Promise<Response | null>;
 };
 
 function connect(socketPath: string): Promise<Client> {
   return new Promise((resolve, reject) => {
-    const responses = new Map<number, { exit_code: number; signal?: number }>();
-    const waiters = new Map<number, (r: { exit_code: number }) => void>();
+    const responses = new Map<number, Response>();
+    let out = "";
+    const errors: Array<{ code: string; id?: number }> = [];
     const client = connectToSession(socketPath, {
       onConnect: () => resolve(wrapped),
       onJson: (message) => {
-        if (message.type === "exec_response") {
+        if (message.type === "exec_response")
           responses.set(message.id, message);
-          waiters.get(message.id)?.(message);
-        }
+        if (message.type === "error") errors.push(message);
       },
       onBinary: (frame) => {
-        wrapped.output += decodeOutputFrame(frame).data.toString();
+        out += decodeOutputFrame(frame).data.toString();
       },
       onClose: (error) => {
         if (error) reject(error);
       },
     });
     const wrapped: Client = Object.assign(client, {
-      responses,
-      output: "",
-      waitResponse: (id: number) =>
-        new Promise<{ exit_code: number; signal?: number }>((done) => {
+      output: () => out,
+      errors,
+      waitResponse: async (id: number, ms = 10000) => {
+        for (let i = 0; i < ms / 20; i++) {
           const seen = responses.get(id);
-          if (seen) done(seen);
-          else waiters.set(id, done);
-        }),
+          if (seen) return seen;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        return null;
+      },
     });
   });
 }
 
-test("session socket: a client that disconnects takes its command along", {
-  skip,
-  timeout,
-}, async () => {
-  const { vm, socketPath } = await sessionVm();
-  const client = await connect(socketPath);
-  client.send({
-    type: "exec",
-    id: 1,
-    cmd: "/bin/sh",
-    argv: ["-c", "sleep 301 & sleep 301"],
-    stdin: true,
-  });
-  assert.equal(await waitForCount(vm, "sleep 301", 2), 2);
-  client.close();
-  assert.equal(
-    await waitForCount(vm, "sleep 301", 0),
-    0,
-    "the command outlived its client",
-  );
-});
+let nextId = 1000;
 
-test("session socket: exec_signal signals the command", {
-  skip,
-  timeout,
-}, async () => {
-  const { vm, socketPath } = await sessionVm();
-  const client = await connect(socketPath);
+/** Runs a shell script through the socket and returns its output */
+async function run(socketPath: string, script: string): Promise<string> {
+  const c = await connect(socketPath);
+  const id = nextId++;
   try {
+    c.send({ type: "exec", id, cmd: "/bin/sh", argv: ["-c", script] });
+    const r = await c.waitResponse(id, 20000);
+    assert.ok(r, `no response to ${script}`);
+    return c.output();
+  } finally {
+    c.close();
+  }
+}
+
+/** Guest processes whose command line matches the ERE `re` */
+async function count(socketPath: string, re: string): Promise<number> {
+  return Number(
+    (await run(socketPath, `ps -o args | grep -cE '${re}' || true`)).trim(),
+  );
+}
+
+async function waitForCount(
+  socketPath: string,
+  re: string,
+  want: number,
+  tries = 100,
+): Promise<number> {
+  let n = -1;
+  for (let i = 0; i < tries; i++) {
+    n = await count(socketPath, re);
+    if (n === want) return n;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return n;
+}
+
+const b64 = (s: string) => Buffer.from(s).toString("base64");
+
+const ownerNames = ["sdk", ...(nativeCli ? ["static"] : [])];
+
+for (const ownerName of ownerNames) {
+  const label = `session socket (${ownerName} owner)`;
+
+  test(`${label}: a client that disconnects hangs its command up`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    const client = await connect(socketPath);
     client.send({
       type: "exec",
-      id: 7,
+      id: 1,
       cmd: "/bin/sh",
-      argv: ["-c", "sleep 302 & sleep 302"],
+      argv: ["-c", "sleep 301 & sleep 301"],
+      stdin: true,
     });
-    assert.equal(await waitForCount(vm, "sleep 302", 2), 2);
-    client.send({ type: "exec_signal", id: 7, signal: 15 });
-    const response = await client.waitResponse(7);
-    assert.equal(response.signal, 15);
-    // the signal reached the command's process group
-    assert.equal(await waitForCount(vm, "sleep 302", 0), 0);
-  } finally {
+    assert.equal(await waitForCount(socketPath, "^sleep 301", 2), 2);
     client.close();
-  }
-});
+    assert.equal(await waitForCount(socketPath, "^sleep 301", 0), 0);
+  });
+
+  test(`${label}: a hung-up command's cleanup handler runs and ends what it started`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    const marker = `/tmp/cleaned-${ownerName}-${process.pid}`;
+    const client = await connect(socketPath);
+    // its child runs in a session of its own: no group signal reaches it,
+    // only the command's handler (as pi-env ends the commands it runs)
+    client.send({
+      type: "exec",
+      id: 2,
+      cmd: "/bin/sh",
+      argv: [
+        "-c",
+        `trap 'kill $child; touch ${marker}; exit 0' HUP; setsid sleep 304 & child=$!; wait`,
+      ],
+      stdin: true,
+    });
+    assert.equal(await waitForCount(socketPath, "^sleep 304", 1), 1);
+    client.close();
+    assert.equal(await waitForCount(socketPath, "^sleep 304", 0), 0);
+    assert.match(await run(socketPath, `ls ${marker}`), new RegExp(marker));
+  });
+
+  test(`${label}: a command that ignores the hang-up is killed after the grace`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    const client = await connect(socketPath);
+    client.send({
+      type: "exec",
+      id: 3,
+      cmd: "/bin/sh",
+      argv: ["-c", "trap '' HUP; sleep 305 & sleep 305"],
+    });
+    assert.equal(await waitForCount(socketPath, "^sleep 305", 2), 2);
+    const closed = Date.now();
+    client.close();
+    assert.equal(await waitForCount(socketPath, "^sleep 305", 0), 0);
+    assert.ok(Date.now() - closed >= 1000, "killed before the grace");
+  });
+
+  test(`${label}: an interactive bash's background job ends with the hang-up`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const { socketPath } = await owner(ownerName);
+    if (!(await run(socketPath, "command -v bash || true")).trim()) {
+      return t.skip("the guest image has no bash");
+    }
+    const client = await connect(socketPath);
+    client.send({
+      type: "exec",
+      id: 4,
+      cmd: "bash",
+      argv: ["-i"],
+      pty: true,
+      stdin: true,
+      env: ["TERM=dumb"],
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    client.send({
+      type: "stdin",
+      id: 4,
+      data: b64("sleep 306 &\nsleep 307\n"),
+    });
+    assert.equal(await waitForCount(socketPath, "^sleep 306", 1), 1);
+    assert.equal(await waitForCount(socketPath, "^sleep 307", 1), 1);
+    client.close();
+    assert.equal(await waitForCount(socketPath, "^sleep 30[67]", 0), 0);
+  });
+
+  test(`${label}: commands hung up or signalled right as they start do not survive`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    for (let i = 0; i < 16; i++) {
+      const c = await connect(socketPath);
+      c.send({
+        type: "exec",
+        id: 10 + i,
+        cmd: "sleep",
+        argv: ["308"],
+        stdin: true,
+      });
+      c.close();
+    }
+    const c = await connect(socketPath);
+    try {
+      for (let i = 0; i < 8; i++) {
+        c.send({ type: "exec", id: 40 + i, cmd: "sleep", argv: ["309"] });
+        c.send({ type: "exec_signal", id: 40 + i, signal: 9 });
+      }
+      for (let i = 0; i < 8; i++) {
+        const r = await c.waitResponse(40 + i);
+        assert.equal(r?.signal, 9, `exec ${40 + i}: ${JSON.stringify(r)}`);
+      }
+    } finally {
+      c.close();
+    }
+    assert.equal(await waitForCount(socketPath, "^sleep 30[89]", 0), 0);
+  });
+
+  test(`${label}: a hung-up command with exhausted output credit still ends`, {
+    skip,
+    timeout,
+  }, async () => {
+    const o = await owner(ownerName);
+    const c = await connect(o.socketPath);
+    // nobody grants credit: `yes` blocks once its window is used up
+    c.send({
+      type: "exec",
+      id: 50,
+      cmd: "yes",
+      argv: [],
+      stdout_window: 65536,
+    });
+    for (let i = 0; i < 100 && c.output().length < 65536; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    c.close();
+    assert.equal(await waitForCount(o.socketPath, "^yes", 0), 0);
+    // its admission and the file operations behind it are free again
+    if (o.readFile) {
+      const text = await Promise.race([
+        o.readFile("/etc/hostname"),
+        new Promise<string>((r) => setTimeout(() => r("timed out"), 5000)),
+      ]);
+      assert.notEqual(text, "timed out");
+    }
+  });
+
+  test(`${label}: an invalid signal is refused without losing the command`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    const c = await connect(socketPath);
+    try {
+      c.send({ type: "exec", id: 60, cmd: "sleep", argv: ["310"] });
+      assert.equal(await waitForCount(socketPath, "^sleep 310", 1), 1);
+      c.send({ type: "exec_signal", id: 60, signal: 0 });
+      for (let i = 0; i < 100 && c.errors.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(
+        c.errors.map((e) => [e.code, e.id]),
+        [["invalid_request", 60]],
+      );
+      c.send({ type: "exec_signal", id: 60, signal: 15 });
+      assert.equal((await c.waitResponse(60))?.signal, 15);
+    } finally {
+      c.close();
+    }
+  });
+}
 
 /** The Node CLI and, when built, the static one */
 function clis(): Array<[string, string[]]> {
   const list: Array<[string, string[]]> = [
     ["node", [process.execPath, path.join(hostDir, "bin", "gondolin.ts")]],
   ];
-  const native = resolveNativeCli();
-  if (native) list.push(["native", [native]]);
+  if (nativeCli) list.push(["native", [nativeCli]]);
   return list;
 }
 
+function runCli(
+  cli: string[],
+  args: string[],
+  stdio: { input?: Buffer; fd?: number },
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn(cli[0]!, [...cli.slice(1), ...args], {
+    stdio: [stdio.fd ?? "pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout!.setEncoding("utf8").on("data", (d) => {
+    stdout += d;
+  });
+  child.stderr!.setEncoding("utf8").on("data", (d) => {
+    stderr += d;
+  });
+  if (stdio.input) child.stdin!.end(stdio.input);
+  return new Promise((resolve) =>
+    child.on("close", (status) => resolve({ status, stdout, stderr })),
+  );
+}
+
 for (const [name, cli] of clis()) {
+  // the SDK owner's stdin chunk limit is 16 KiB: the session splits the
+  // CLI's 64 KiB messages
   test(`session socket (${name} cli): exec --sock --stdin streams stdin`, {
     skip,
     timeout,
   }, async () => {
-    const { socketPath } = await sessionVm();
+    const { socketPath } = await owner("sdk");
     const input = Buffer.alloc(3 * 1024 * 1024 + 17, "x");
-    const child = spawn(
-      cli[0]!,
-      [
-        ...cli.slice(1),
-        "exec",
-        "--sock",
-        socketPath,
-        "--stdin",
-        "--",
-        "/bin/sh",
-        "-c",
-        "wc -c",
-      ],
-      { stdio: ["pipe", "pipe", "pipe"] },
+    const r = await runCli(
+      cli,
+      ["exec", "--sock", socketPath, "--stdin", "--", "/bin/sh", "-c", "wc -c"],
+      { input },
     );
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (d) => {
-      stdout += d;
-    });
-    child.stderr.setEncoding("utf8").on("data", (d) => {
-      stderr += d;
-    });
-    child.stdin.end(input);
-    const status = await new Promise<number | null>((resolve) =>
-      child.on("close", resolve),
-    );
-    assert.equal(status, 0, stderr);
-    assert.equal(stdout.trim(), String(input.length), stderr);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), String(input.length), r.stderr);
+  });
+
+  test(`session socket (${name} cli): a stdin that cannot be read fails the command`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const { socketPath } = await owner("sdk");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-stdin-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    // a write-only descriptor: every read fails (EBADF)
+    const fd = fs.openSync(path.join(dir, "writeonly"), "w");
+    try {
+      const r = await runCli(
+        cli,
+        ["exec", "--sock", socketPath, "--stdin", "--", "wc", "-c"],
+        { fd },
+      );
+      assert.notEqual(r.status, 0, r.stdout);
+      assert.match(r.stderr, /cannot read stdin/);
+    } finally {
+      fs.closeSync(fd);
+    }
   });
 
   test(`session socket (${name} cli): a killed exec --sock takes its command along`, {
     skip,
     timeout,
   }, async () => {
-    const { vm, socketPath } = await sessionVm();
+    const { socketPath } = await owner("sdk");
     const child = spawn(
       cli[0]!,
       [
@@ -217,13 +452,9 @@ for (const [name, cli] of clis()) {
       { stdio: "ignore" },
     );
     const closed = new Promise((resolve) => child.on("close", resolve));
-    assert.equal(await waitForCount(vm, "sleep 303", 2), 2);
+    assert.equal(await waitForCount(socketPath, "^sleep 303", 2), 2);
     child.kill("SIGKILL");
     await closed;
-    assert.equal(
-      await waitForCount(vm, "sleep 303", 0),
-      0,
-      "the command outlived its client",
-    );
+    assert.equal(await waitForCount(socketPath, "^sleep 303", 0), 0);
   });
 }

@@ -11,6 +11,7 @@ import {
   type ClientMessage,
   type ServerMessage,
 } from "../src/sandbox/control-protocol.ts";
+import { resolveNativeCli } from "./helpers/native-cli.ts";
 
 const hostDir = path.join(import.meta.dirname, "..");
 
@@ -483,3 +484,63 @@ test("cli exec --sock runs commands sequentially and preserves the first failure
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * A session owner from before 0.15.0 never acknowledges stdin: both CLIs
+ * fail clearly instead of waiting forever once 1 MiB is unacknowledged.
+ */
+for (const [name, cli] of [
+  ["node", [process.execPath, "bin/gondolin.ts"]],
+  ...(resolveNativeCli() ? [["native", [resolveNativeCli()!]]] : []),
+] as Array<[string, string[]]>) {
+  test(`cli exec --sock --stdin (${name}): a session that never acknowledges stdin fails clearly`, {
+    timeout: 30_000,
+  }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
+    const socketPath = path.join(dir, "legacy.sock");
+    let received = 0;
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      readClientMessages(socket, (message) => {
+        if (message.type === "stdin" && typeof message.data === "string") {
+          received += Buffer.from(message.data, "base64").length;
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const child = spawn(
+        cli[0]!,
+        [
+          ...cli.slice(1),
+          "exec",
+          "--sock",
+          socketPath,
+          "--stdin",
+          "--",
+          "wc",
+          "-c",
+        ],
+        { cwd: hostDir, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (d) => {
+        stderr += d;
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(Buffer.alloc(2 * 1024 * 1024));
+      const status = await new Promise<number | null>((resolve) =>
+        child.on("close", resolve),
+      );
+      assert.notEqual(status, 0);
+      assert.match(stderr, /acknowledges no stdin/);
+      assert.ok(
+        received >= 1024 * 1024 && received < 2 * 1024 * 1024,
+        `${received}`,
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
