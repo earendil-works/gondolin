@@ -896,7 +896,7 @@ test("http hooks update secret host allowlists after creation", async () => {
   assert.equal(request.headers.get("authorization"), "Bearer secret-value");
 });
 
-test("http hooks delete secrets by substituting empty strings", async () => {
+test("http hooks refuse requests carrying a deleted secret's placeholder", async () => {
   const { httpHooks, env, allowedHosts, secretManager } = createHttpHooks({
     secrets: {
       API_KEY: {
@@ -904,24 +904,33 @@ test("http hooks delete secrets by substituting empty strings", async () => {
         value: "secret-value",
       },
     },
+    replaceSecretsInQuery: true,
   });
 
   secretManager.deleteSecret("API_KEY");
 
   assert.deepEqual(allowedHosts, ["*"]);
 
-  const request = await runRequestHook(
-    httpHooks.onRequest!,
-    makeRequest({
-      method: "GET",
-      url: "https://example.org/data",
-      headers: {
-        authorization: `Bearer ${env.API_KEY}`,
-      },
-    }),
-  );
-
-  assert.match(request.headers.get("authorization") ?? "", /^Bearer ?$/);
+  // previously the placeholder was replaced with "" and the request sent (#215)
+  const basic = Buffer.from(`user:${env.API_KEY}`).toString("base64");
+  for (const [url, headers] of [
+    ["https://example.com/data", { authorization: `Bearer ${env.API_KEY}` }],
+    ["https://example.org/data", { authorization: `Bearer ${env.API_KEY}` }],
+    ["https://example.com/data", { authorization: `Basic ${basic}` }],
+    [
+      "https://example.com/data",
+      { "x-api-key": `${env.GONDOLIN_SECRET}.api_key` },
+    ],
+    [`https://example.com/data?key=${env.API_KEY}`, {}],
+  ] as const) {
+    await assert.rejects(
+      async () =>
+        httpHooks.onRequest!(makeRequest({ method: "GET", url, headers })),
+      (err) =>
+        err instanceof HttpRequestBlockedError &&
+        err.message.startsWith("secret API_KEY deleted for host: "),
+    );
+  }
 
   await assert.rejects(
     async () =>

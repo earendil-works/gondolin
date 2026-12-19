@@ -40,7 +40,8 @@ pub fn url_hostname(url: &str) -> String {
 ///
 /// Checks that real secret values only go to allowed hosts and that revoked or
 /// deleted values are not sent at all, then replaces placeholders in headers
-/// (incl. Basic auth) and optionally URL query parameters.
+/// (incl. Basic auth) and optionally URL query parameters. A request that
+/// still carries a deleted secret's placeholder is refused.
 pub fn apply_secrets(rules: &HttpRules, head: &mut RequestHead) -> Result<(), Blocked> {
     let hostname = url_hostname(&head.url);
     let entries = &rules.secrets;
@@ -442,16 +443,22 @@ fn apply_replacements(
             continue;
         }
         out.push_str(&value[offset..r.start]);
-        if !r.entry.deleted {
-            if !matches_any_host(hostname, &r.entry.hosts) {
-                return Err(Blocked::forbidden(format!(
-                    "secret {} not allowed for host: {}",
-                    r.entry.name,
-                    unknown(hostname)
-                )));
-            }
-            out.push_str(&r.entry.value);
+        if r.entry.deleted {
+            // sending it with an empty value would still let the request out
+            return Err(Blocked::forbidden(format!(
+                "secret {} deleted for host: {}",
+                r.entry.name,
+                unknown(hostname)
+            )));
         }
+        if !matches_any_host(hostname, &r.entry.hosts) {
+            return Err(Blocked::forbidden(format!(
+                "secret {} not allowed for host: {}",
+                r.entry.name,
+                unknown(hostname)
+            )));
+        }
+        out.push_str(&r.entry.value);
         offset = r.end;
     }
     out.push_str(&value[offset..]);
@@ -840,11 +847,23 @@ mod tests {
             )
             .is_err()
         );
+        // the placeholder of a deleted secret is refused, not replaced with
+        // an empty value (#215): in headers, Basic auth and the query
         let ph = r.secrets[0].placeholder.clone();
-        let out =
-            run(&r, head("https://example.org/", &[("authorization", &format!("Bearer {ph}"))]))
-                .unwrap();
-        assert_eq!(out.headers[0].1, "Bearer ");
+        let basic = base64_encode(format!("user:{ph}").as_bytes());
+        for h in [
+            head("https://example.com/", &[("authorization", &format!("Bearer {ph}"))]),
+            head("https://example.org/", &[("authorization", &format!("Bearer {ph}"))]),
+            head("https://example.com/", &[("authorization", &format!("Basic {basic}"))]),
+            head(&format!("https://example.com/data?key={ph}"), &[]),
+        ] {
+            let err = run(&r, h).unwrap_err();
+            assert!(err.message.contains("secret API_KEY deleted for host"), "{}", err.message);
+        }
+        // also through the shared marker
+        let marker = format!("{MARKER}.api_key");
+        let err = run(&r, head("https://example.com/", &[("x-api-key", &marker)])).unwrap_err();
+        assert!(err.message.contains("secret API_KEY deleted for host: example.com"));
     }
 
     #[test]

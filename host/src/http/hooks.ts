@@ -135,7 +135,7 @@ export type SecretManagerEntry = {
   placeholder: string;
   /** allowed host patterns */
   hosts: string[];
-  /** whether placeholder substitution yields an empty string */
+  /** whether the secret was deleted (requests using its placeholder are refused) */
   deleted: boolean;
 };
 
@@ -144,7 +144,7 @@ export type SecretManager = {
   listSecrets(): SecretManagerEntry[];
   /** update an existing secret */
   updateSecret(name: string, options: UpdateSecretOptions): void;
-  /** replace an existing secret with an empty string */
+  /** delete a secret; requests still using its placeholder are refused */
   deleteSecret(name: string): void;
 };
 
@@ -1187,11 +1187,13 @@ function applySecretReplacements(
     updated += value.slice(offset, replacement.start);
 
     if (replacement.entry.deleted) {
-      updated += "";
-    } else {
-      assertSecretAllowedForHost(replacement.entry, hostname);
-      updated += replacement.entry.value;
+      // sending it with an empty value would still let the request out
+      throw new HttpRequestBlockedError(
+        `secret ${replacement.entry.name} deleted for host: ${hostname || "unknown"}`,
+      );
     }
+    assertSecretAllowedForHost(replacement.entry, hostname);
+    updated += replacement.entry.value;
 
     offset = replacement.end;
   }

@@ -139,7 +139,7 @@ gondolin_wire::wire_struct! {
         pub revoked_values: Vec<String> = SecretRule::default().revoked_values,
         /// normalized host patterns this secret may be sent to
         pub hosts: Vec<String> = SecretRule::default().hosts,
-        /// whether the secret was deleted (placeholders become empty strings)
+        /// whether the secret was deleted (requests using its placeholder are refused)
         pub deleted: bool = SecretRule::default().deleted,
     }
 }

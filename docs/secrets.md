@@ -251,7 +251,7 @@ const vm = await VM.create({ httpHooks, env });
 secretManager.updateSecret("API_KEY", { value: newKey });
 secretManager.updateSecret("API_KEY", { hosts: ["api.example.com", "*.example.net"] });
 
-// from now on the placeholder is replaced by an empty string
+// from now on requests that use the placeholder are refused
 secretManager.deleteSecret("API_KEY");
 
 console.log(secretManager.listSecrets()); // [{ name, placeholder, hosts, deleted }]
@@ -260,9 +260,10 @@ console.log(secretManager.listSecrets()); // [{ name, placeholder, hosts, delete
 - After `updateSecret()` with a new value, the old value is revoked: requests
   that contain it (in headers, or in the query string with
   `replaceSecretsInQuery`) are blocked for every host.
-- After `deleteSecret()`, the placeholder is substituted with an empty string
-  and requests containing the deleted value are blocked. A deleted secret
-  cannot be updated again.
+- After `deleteSecret()`, requests that still carry the placeholder (also as
+  `$GONDOLIN_SECRET.<name>`) or contain the deleted value are refused with
+  `403 Forbidden` and `secret NAME deleted for host: HOST`; they are not sent
+  with an empty credential. A deleted secret cannot be updated again.
 - Unknown secret names throw.
 
 ## Hook Ordering
