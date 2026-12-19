@@ -404,6 +404,15 @@ process that created the VM; set it with `sessionLabel`:
 const vm = await VM.create({ sessionLabel: "agent task 42" });
 ```
 
+A command run through the session socket belongs to the connection that
+started it: when the client disconnects (it exits, is killed or closes the
+socket) the session kills the command and the processes it started
+(`SIGKILL` to its process group, like aborting `vm.exec()`; guest images
+older than 0.15.0 cannot be signalled and only get their stdin closed). A
+client sends input with `stdin` messages after an `exec` with `stdin: true`,
+and signals its command with `{ type: "exec_signal", id, signal }` (a Linux
+signal number), answered by the command's `exec_response`.
+
 The registry helpers are exported for programmatic use: `listSessions()`,
 `findSession(idOrPrefix)`, `gcSessions()` and `connectToSession()`; see
 [SDK Reference](./sdk.md#sessions). See

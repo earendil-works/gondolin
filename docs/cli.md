@@ -412,6 +412,18 @@ No VM is created; command output is written to stdout/stderr and the process
 exits with the command's exit code. Use `gondolin attach` for interactive
 shells.
 
+`--stdin` streams this process's stdin to the command (one command only;
+without it the command's stdin is empty):
+
+```bash
+tar -C src -cf - . | gondolin exec --sock SESSION_ID --stdin -- tar -C /work -xf -
+```
+
+The command lives as long as `gondolin exec`: if the process exits or is
+killed before the command finishes, the session kills the command and the
+processes it started (`SIGKILL` to its process group), as aborting
+`vm.exec()` does.
+
 ### `gondolin list`
 
 List registered VM sessions:
@@ -444,7 +456,8 @@ gondolin attach <SESSION_ID> [options] [-- COMMAND [ARGS...]]
 - Default command is `bash -i` (falls back to `/bin/sh -i` if bash is
   unavailable)
 - `SESSION_ID` may be a full UUID or an unambiguous UUID prefix
-- `Ctrl-]` detaches locally (the VM keeps running)
+- `Ctrl-]` detaches locally: the VM keeps running, the attached command is
+  killed (a command ends with the client that started it)
 - `--cwd PATH` sets working directory
 - `--env KEY=VALUE` sets environment variables (repeatable)
 
