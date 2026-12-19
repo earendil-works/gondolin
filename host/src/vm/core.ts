@@ -219,6 +219,14 @@ export type SshAccess = {
 
 export type VMState = SandboxState | "unknown";
 
+/** A stop of a VM ({@link VM.onStop}) */
+export type VmStopEvent = {
+  /** why, for messages */
+  reason: string;
+  /** the checkpoint this stop is part of (settles when it is written or failed), or null */
+  checkpoint: Promise<unknown> | null;
+};
+
 export class VM {
   /**
    * Replace the debug log callback.
@@ -264,6 +272,7 @@ export class VM {
   private statusResolve: ((state: SandboxState) => void) | null = null;
   private statusReject: ((error: Error) => void) | null = null;
   private state: SandboxState | "unknown" = "unknown";
+  private stopListeners = new Set<(event: VmStopEvent) => void>();
   /** errors without a request id so far, and the last one (a failed start) */
   private sessionErrors = 0;
   private lastSessionError: Error | null = null;
@@ -2292,7 +2301,15 @@ fi
   }
 
   private updateState(state: SandboxState) {
+    const previous = this.state;
     this.state = state;
+    if (
+      state === "stopped" &&
+      previous !== "stopped" &&
+      previous !== "unknown"
+    ) {
+      this.emitStop("the VM stopped");
+    }
 
     if (this.statusResolve) {
       this.statusResolve(state);
@@ -2395,7 +2412,33 @@ fi
     }
   }
 
+  private emitStop(reason: string) {
+    const event: VmStopEvent = {
+      reason,
+      checkpoint: this.checkpointInFlight,
+    };
+    for (const listener of this.stopListeners) {
+      try {
+        listener(event);
+      } catch {
+        // a listener's problem
+      }
+    }
+  }
+
+  /**
+   * Calls `listener` whenever the VM stops or the connection to its daemon
+   * ends, also when the VM runs on a remote daemon. Stops that are part of
+   * a checkpoint carry it (`event.checkpoint` settles when the checkpoint is
+   * written or failed). Returns a function that removes the listener.
+   */
+  onStop(listener: (event: VmStopEvent) => void): () => void {
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
   private handleDisconnect(error?: Error) {
+    this.emitStop(error?.message ?? "sandbox connection disconnected");
     this.connection = null;
     const disconnectError =
       error ?? new Error("sandbox connection disconnected");

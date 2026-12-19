@@ -1905,8 +1905,12 @@ function serveUsage() {
     "gondolin exec --sock, gondolin attach and gondolin list reach it. SIGTERM or",
   );
   console.log(
-    "SIGINT syncs the guest's disks and stops the VM; SIGHUP is ignored.",
+    "SIGINT (also to the process group) syncs the guest's disks and stops the VM",
   );
+  console.log(
+    "(status 1 if the sync failed); SIGHUP is ignored; a snapshot of the session",
+  );
+  console.log("ends serve once it is written.");
   console.log();
   console.log("Options:");
   console.log("  --config FILE      Configuration file (- or absent: stdin)");
@@ -1988,37 +1992,40 @@ function parseServeArgs(argv: string[]): ServeArgs {
         fail(`Unknown argument: ${arg}`);
     }
   }
-  if (args.log && !args.detach) fail("--log requires --detach");
+  if (args.log && !args.detach && !args.detachedChild) {
+    fail("--log requires --detach");
+  }
   return args;
 }
 
-function readServeConfig(file: string | undefined): string {
-  let bytes: Buffer;
-  if (file === undefined || file === "-") {
-    if (process.stdin.isTTY) {
+/** Reads the serve configuration (stdin or a file) up to the size limit */
+async function readServeConfig(file: string | undefined): Promise<string> {
+  const stream =
+    file === undefined || file === "-"
+      ? process.stdin
+      : fs.createReadStream(file);
+  if (stream === process.stdin && process.stdin.isTTY) {
+    throw new Error(
+      "serve reads its configuration from stdin (or --config FILE); stdin is a terminal",
+    );
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > SERVE_MAX_CONFIG_BYTES) {
+      stream.destroy();
       throw new Error(
-        "serve reads its configuration from stdin (or --config FILE); stdin is a terminal",
+        `the configuration exceeds ${SERVE_MAX_CONFIG_BYTES} bytes`,
       );
     }
-    bytes = fs.readFileSync(0);
-  } else {
-    bytes = fs.readFileSync(file);
+    chunks.push(buf);
   }
-  if (bytes.length > SERVE_MAX_CONFIG_BYTES) {
-    throw new Error(
-      `the configuration exceeds ${SERVE_MAX_CONFIG_BYTES} bytes`,
-    );
-  }
-  return bytes.toString("utf8");
+  return Buffer.concat(chunks).toString("utf8");
 }
 
-/** VM options of a serve configuration (`buildVmOptions` plus what only serve sets) */
 function serveVmOptions(cfg: ServeConfig): Record<string, any> {
-  if (!cfg.networkEnabled && (cfg.secrets.length > 0 || cfg.allowedHosts)) {
-    throw new Error(
-      "network policy (hosts, secrets) needs the network enabled",
-    );
-  }
   const common: CommonOptions = {
     mounts: cfg.mounts.map((m) => ({
       hostPath: m.host,
@@ -2063,7 +2070,9 @@ function serveVmOptions(cfg: ServeConfig): Record<string, any> {
       throw new Error(`root disk does not exist: ${cfg.rootDisk.path}`);
     }
     sandbox.rootDiskPath = diskPath;
-    if (cfg.rootDisk.format) sandbox.rootDiskFormat = cfg.rootDisk.format;
+    // like the static CLI and gondolind: from the extension when not given
+    sandbox.rootDiskFormat =
+      cfg.rootDisk.format ?? (/\.qcow2$/i.test(diskPath) ? "qcow2" : "raw");
     if (cfg.rootDisk.readOnly) sandbox.rootDiskReadOnly = true;
   }
   if (Object.keys(sandbox).length > 0) options.sandbox = sandbox;
@@ -2089,9 +2098,22 @@ function serveVmOptions(cfg: ServeConfig): Record<string, any> {
   return options;
 }
 
-/** `--detach`: serve again in a new session; returns once it is ready */
+/**
+ * `--detach`: serve again in a new session; returns once it is ready. The
+ * child's messages go to `--log` (or a temporary file), not a pipe: it must
+ * not fail writing them once this process is gone; when it fails to start
+ * they are printed here.
+ */
 async function detachServe(args: ServeArgs, doc: string): Promise<number> {
+  // a broken configuration fails here, not in the child
+  parseServeConfig(doc);
   const { spawn } = await import("node:child_process");
+  const temporary = !args.log;
+  const logPath = args.log
+    ? path.resolve(args.log)
+    : path.join(os.tmpdir(), `gondolin-serve-${process.pid}.log`);
+  const logFd = fs.openSync(logPath, "a+");
+  const start = fs.fstatSync(logFd).size;
   const childArgs = [
     ...process.execArgv,
     process.argv[1]!,
@@ -2103,11 +2125,13 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
   if (args.stateFile) {
     childArgs.push("--state-file", path.resolve(args.stateFile));
   }
-  const stderr = args.log ? fs.openSync(args.log, "a") : "ignore";
+  if (!temporary) childArgs.push("--log", logPath);
   const child = spawn(process.execPath, childArgs, {
     detached: true,
-    stdio: ["pipe", "pipe", stderr],
+    stdio: ["pipe", "pipe", logFd],
   });
+  child.stdin!.on("error", () => {});
+  child.stdout!.on("error", () => {});
   child.stdin!.end(doc);
   const line = await new Promise<string | null>((resolve) => {
     let buffered = "";
@@ -2125,20 +2149,51 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
       if (child.exitCode !== null) resolve(child.exitCode);
       else child.on("exit", (c) => resolve(c ?? 1));
     });
-    console.error(
-      `Error: serve failed to start${args.log ? ` (see ${args.log})` : ""}`,
-    );
+    const size = fs.fstatSync(logFd).size;
+    const buf = Buffer.alloc(Math.max(0, size - start));
+    fs.readSync(logFd, buf, 0, buf.length, start);
+    process.stderr.write(buf);
+    fs.closeSync(logFd);
+    if (temporary) fs.rmSync(logPath, { force: true });
+    console.error("Error: serve failed to start");
     return code === 0 ? 1 : code;
   }
+  fs.closeSync(logFd);
+  // the child points its messages elsewhere after the handoff
+  if (temporary) fs.rmSync(logPath, { force: true });
   child.stdout!.destroy();
   child.unref();
   process.stdout.write(`${line}\n`);
   return 0;
 }
 
+/** Removes the state file if it still holds this serve's ready line */
+function removeOwnStateFile(file: string, line: string) {
+  try {
+    if (fs.readFileSync(file, "utf8").trimEnd() === line) fs.rmSync(file);
+  } catch {
+    // gone or replaced
+  }
+}
+
+/** Publishes the ready line atomically; the temporary file never stays */
+function writeServeStateFile(file: string, line: string) {
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${process.pid}`,
+  );
+  try {
+    fs.writeFileSync(tmp, `${line}\n`);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 async function runServe(argv: string[]) {
   const args = parseServeArgs(argv);
-  const doc = readServeConfig(args.config);
+  const doc = await readServeConfig(args.config);
   if (args.detach && !args.printConfigure) {
     process.exit(await detachServe(args, doc));
   }
@@ -2153,76 +2208,141 @@ async function runServe(argv: string[]) {
     }
     process.exit(0);
   }
+  // messages go to stderr, and to --log once a detached serve handed off
+  let logFile: string | null = null;
+  const log = (message: string) => {
+    const text = `gondolin serve: ${message}\n`;
+    if (logFile) {
+      try {
+        fs.appendFileSync(logFile, text);
+      } catch {
+        // nowhere to say it
+      }
+    } else if (!args.detachedChild || !handedOff) {
+      process.stderr.write(text);
+    }
+  };
+  let handedOff = false;
   // a terminal or parent going away is no stop; only SIGTERM/SIGINT are
+  // (the daemon runs in its own process group: group signals reach only us)
   process.on("SIGHUP", () => {});
 
   const vm = await VM.create(vmOptions);
   let stopping = false;
+  let line = "";
   const stateFile = args.stateFile ? path.resolve(args.stateFile) : null;
   const finish = async (code: number, reason: string, sync: boolean) => {
     if (stopping) return;
     stopping = true;
-    console.error(`gondolin serve: ${reason}`);
-    if (sync) {
-      try {
-        const synced = vm.exec([
-          "/bin/sh",
-          "-c",
-          "sync; sync -f / 2>/dev/null; true",
-        ]);
-        await Promise.race([
-          synced,
-          delay(SERVE_STOP_SYNC_TIMEOUT_MS).then(() => {
-            throw new Error("timed out");
-          }),
-        ]);
-      } catch (err) {
-        console.error(
-          `gondolin serve: guest sync failed: ${errorMessage(err)}`,
-        );
-      }
-    }
+    log(reason);
+    if (sync && !(await syncServeGuest(vm, log))) code = 1;
     await vm.close().catch(() => {});
-    if (stateFile) fs.rmSync(stateFile, { force: true });
+    if (stateFile && line) removeOwnStateFile(stateFile, line);
     process.exit(code);
   };
   process.on("SIGTERM", () => void finish(0, "stopping (signal 15)", true));
   process.on("SIGINT", () => void finish(0, "stopping (signal 2)", true));
-
   try {
     await vm.start();
   } catch (err) {
+    stopping = true;
     await vm.close().catch(() => {});
     throw err;
   }
   const session = await findSession(vm.id);
-  const line = JSON.stringify({
+  if (!session?.alive || !session.socketPath) {
+    // nobody could reach this VM: no service to report ready
+    stopping = true;
+    await vm.close().catch(() => {});
+    throw new Error("serve could not listen on its session socket");
+  }
+  line = JSON.stringify({
     session: vm.id,
-    socket: session?.socketPath ?? null,
+    socket: session.socketPath,
     pid: process.pid,
     vmmPid: vm.getHostPid(),
   });
   if (stateFile) {
-    const tmp = `${stateFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, `${line}\n`);
-    fs.renameSync(tmp, stateFile);
-  }
-  await new Promise<void>((resolve) =>
-    process.stdout.write(`${line}\n`, () => resolve()),
-  );
-  if (args.detachedChild) {
-    // the starting process has the line; serve writes nothing more there
-    process.stdin.destroy();
-    process.stdout.on("error", () => {});
-  }
-  console.error(`gondolin serve: session ${vm.id} running`);
-  // the VM stopping on its own (guest poweroff, VMM crash) ends serve
-  const watch = setInterval(() => {
-    if (!stopping && vm.getHostPid() === null) {
-      clearInterval(watch);
-      void finish(1, "the VM stopped", false);
+    try {
+      writeServeStateFile(stateFile, line);
+    } catch (err) {
+      line = "";
+      stopping = true;
+      await vm.close().catch(() => {});
+      throw new Error(`cannot write ${stateFile}: ${errorMessage(err)}`);
     }
-  }, 1000);
+  }
+  // the VM stopping on its own (guest poweroff, VMM crash, remote daemon
+  // gone) ends serve; a snapshot ends it once the checkpoint is written
+  vm.onStop((event) => {
+    if (stopping) return;
+    if (event.checkpoint) {
+      stopping = true;
+      void event.checkpoint.then(
+        async () => {
+          log("the session was snapshotted");
+          await vm.close().catch(() => {});
+          if (stateFile && line) removeOwnStateFile(stateFile, line);
+          process.exit(0);
+        },
+        async (err: unknown) => {
+          log(`the snapshot failed: ${errorMessage(err)}`);
+          await vm.close().catch(() => {});
+          if (stateFile && line) removeOwnStateFile(stateFile, line);
+          process.exit(1);
+        },
+      );
+      return;
+    }
+    void finish(1, `the VM stopped: ${event.reason}`, false);
+  });
+
+  // the handoff: whoever started serve gets the ready line, or serve stops
+  process.stdout.on("error", () => {});
+  const delivered = await new Promise<boolean>((resolve) => {
+    process.stdout.write(`${line}\n`, (err) => resolve(!err));
+  });
+  if (!delivered) {
+    await finish(1, "cannot deliver the ready line; stopping", false);
+    return;
+  }
+  handedOff = true;
+  if (args.detachedChild) {
+    process.stdin.destroy();
+    logFile = args.log ?? null;
+  }
+  log(`session ${vm.id} running`);
+}
+
+/**
+ * Flushes the guest's filesystems before serve closes the VM (closing just
+ * stops the VMM), with a private command line (absolute paths, its own
+ * `PATH`); false when the sync failed or timed out.
+ */
+async function syncServeGuest(
+  vm: VM,
+  log: (message: string) => void,
+): Promise<boolean> {
+  try {
+    const result = await Promise.race([
+      vm.exec(["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"], {
+        env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
+      }),
+      delay(SERVE_STOP_SYNC_TIMEOUT_MS).then(() => {
+        throw new Error("timed out");
+      }),
+    ]);
+    if (result.exitCode !== 0) {
+      log(
+        `guest sync exited with ${result.exitCode}: ${String(result.stderr).trim()}`,
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    log(`guest sync failed: ${errorMessage(err)}`);
+    return false;
+  }
 }
 
 type BashArgs = CommonOptions & {

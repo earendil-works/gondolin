@@ -5,6 +5,7 @@
  */
 
 import fs from "node:fs";
+import net from "node:net";
 
 /** A host directory mounted into the guest */
 export type ServeMount = {
@@ -80,6 +81,27 @@ function entries(
 function text(v: unknown, path: string): string {
   if (typeof v !== "string") throw invalid(path, "must be a string");
   return v;
+}
+
+/** A string from `choices` */
+function oneOf<const T extends string>(
+  v: unknown,
+  path: string,
+  choices: readonly T[],
+): T {
+  const s = text(v, path);
+  if ((choices as readonly string[]).includes(s)) return s as T;
+  const list = `${choices.slice(0, -1).join(", ")} or ${choices[choices.length - 1]}`;
+  throw invalid(path, `must be ${list}`);
+}
+
+/** A qemu-style size: digits and an optional `K`, `M`, `G` or `T` */
+function size(v: unknown, path: string): string {
+  const s = text(v, path);
+  if (!/^[0-9]+[kKmMgGtT]?$/.test(s)) {
+    throw invalid(path, "must be a size such as 512M or 2G");
+  }
+  return s;
 }
 
 function flag(v: unknown, path: string): boolean {
@@ -200,7 +222,7 @@ export function parseServeConfig(
         cfg.image = text(v, key);
         break;
       case "vmm":
-        cfg.vmm = text(v, key) as ServeConfig["vmm"];
+        cfg.vmm = oneOf(v, key, ["qemu", "krun", "firecracker"]);
         break;
       case "cpus":
         if (!Number.isInteger(v) || (v as number) < 1 || (v as number) > 255) {
@@ -209,17 +231,18 @@ export function parseServeConfig(
         cfg.cpus = v as number;
         break;
       case "memory":
-        cfg.memory = text(v, key);
+        cfg.memory = size(v, key);
         break;
       case "rootfs":
         for (const [k, value] of entries(v, key, ["mode", "size"])) {
           if (k === "mode") {
-            cfg.rootfsMode = text(
-              value,
-              "rootfs.mode",
-            ) as ServeConfig["rootfsMode"];
+            cfg.rootfsMode = oneOf(value, "rootfs.mode", [
+              "cow",
+              "readonly",
+              "memory",
+            ]);
           } else {
-            cfg.rootfsSize = text(value, "rootfs.size");
+            cfg.rootfsSize = size(value, "rootfs.size");
           }
         }
         break;
@@ -235,7 +258,7 @@ export function parseServeConfig(
         ])) {
           if (k === "path") disk.path = text(value, "rootDisk.path");
           else if (k === "format") {
-            disk.format = text(value, "rootDisk.format") as "raw" | "qcow2";
+            disk.format = oneOf(value, "rootDisk.format", ["raw", "qcow2"]);
           } else disk.readOnly = flag(value, "rootDisk.readOnly");
         }
         if (!disk.path) throw invalid("rootDisk.path", "is required");
@@ -266,8 +289,8 @@ export function parseServeConfig(
       case "memoryMounts":
         cfg.memoryMounts = texts(v, key);
         break;
-      case "network":
-        for (const [k, value] of entries(v, key, [
+      case "network": {
+        const network = entries(v, key, [
           "enabled",
           "allowedHosts",
           "secrets",
@@ -275,7 +298,18 @@ export function parseServeConfig(
           "dns",
           "dnsTrustedServers",
           "disableWebSockets",
-        ])) {
+        ]);
+        // without a network the policy keys would be ignored: a mistake
+        if (network.some(([k, value]) => k === "enabled" && value === false)) {
+          const other = network.find(([k]) => k !== "enabled");
+          if (other) {
+            throw invalid(
+              `network.${other[0]}`,
+              "needs the network (network.enabled is false)",
+            );
+          }
+        }
+        for (const [k, value] of network) {
           const path = `network.${k}`;
           switch (k) {
             case "enabled":
@@ -296,16 +330,24 @@ export function parseServeConfig(
               cfg.secretMarkerEnv = text(value, path);
               break;
             case "dns":
-              cfg.dnsMode = text(value, path) as ServeConfig["dnsMode"];
+              cfg.dnsMode = oneOf(value, path, [
+                "synthetic",
+                "trusted",
+                "open",
+              ]);
               break;
             case "dnsTrustedServers":
               cfg.dnsTrustedServers = texts(value, path);
+              if (cfg.dnsTrustedServers.some((s) => net.isIPv4(s) === false)) {
+                throw invalid(path, "must list IPv4 addresses");
+              }
               break;
             default:
               cfg.disableWebSockets = flag(value, path);
           }
         }
         break;
+      }
       case "env":
         cfg.env = envList(v, key);
         break;
