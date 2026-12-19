@@ -327,8 +327,15 @@ pub fn prepare_with_image(
     // --- root disk (VM constructor)
     let rootfs_size = common.rootfs_size.as_deref().map(parse_disk_size).transpose()?;
     let rootfs = image.rootfs.display().to_string();
+    if let Some(mode) = &common.rootfs_mode
+        && !matches!(mode.as_str(), "cow" | "readonly" | "memory")
+    {
+        return Err(format!("invalid rootfs mode: {mode} (expected cow, readonly or memory)"));
+    }
     let mode = if resume.is_some() {
         "checkpoint".to_string()
+    } else if let Some(mode) = &common.rootfs_mode {
+        mode.clone()
     } else {
         match image.rootfs_mode {
             Some(RootfsMode::Readonly) => "readonly",
@@ -337,6 +344,63 @@ pub fn prepare_with_image(
         }
         .to_string()
     };
+    if mode == "readonly" && rootfs_size.is_some() && common.root_disk.is_none() {
+        return Err(
+            "rootfs.size requires a writable root disk (rootfs.mode cannot be readonly)".into()
+        );
+    }
+    // `configuredRootDisk`: the controller's own disk, attached as is (the
+    // daemon only grows it for `rootfs.size`)
+    let root_disk = match (&common.root_disk, resume) {
+        (Some(_), Some(_)) => return Err("a root disk cannot be combined with a resume".into()),
+        (Some(disk), None) => {
+            if let Some(format) = &disk.format
+                && !matches!(format.as_str(), "raw" | "qcow2")
+            {
+                return Err(format!("invalid root disk format: {format} (expected raw or qcow2)"));
+            }
+            let path = std::path::absolute(&disk.path).map_err(|e| e.to_string())?;
+            if !path.exists() {
+                return Err(format!("root disk does not exist: {}", disk.path));
+            }
+            if rootfs_size.is_some() && disk.read_only {
+                return Err(
+                    "rootfs.size requires a writable root disk (rootDisk.readOnly is set)".into()
+                );
+            }
+            let path = path.display().to_string();
+            RootDisk {
+                format: disk
+                    .format
+                    .clone()
+                    .unwrap_or_else(|| gondolind::rootdisk::infer_format(&path).into()),
+                path,
+                read_only: disk.read_only,
+                snapshot: false,
+                mode: None,
+                size: rootfs_size,
+            }
+        }
+        (None, _) => RootDisk {
+            path: rootfs.clone(),
+            format: gondolind::rootdisk::infer_format(&rootfs).into(),
+            read_only: false,
+            snapshot: false,
+            mode: Some(mode.clone()),
+            size: rootfs_size,
+        },
+    };
+    let memory = match &common.memory {
+        Some(m) => {
+            gondolind::krun::parse_memory_mib(m).map_err(|_| format!("invalid memory: {m:?}"))?;
+            m.clone()
+        }
+        None => "1G".into(),
+    };
+    let cpus = common.cpus.unwrap_or(2);
+    if !(1..=255).contains(&cpus) {
+        return Err(format!("invalid cpu count: {cpus} (expected 1 to 255)"));
+    }
     let vm = VmConfig {
         vmm: Some(vmm.clone()),
         krun_runner_path: krun.then(|| detected_runner.unwrap_or_else(krun_runner_path)),
@@ -348,16 +412,9 @@ pub fn prepare_with_image(
         arch: None,
         kernel_path: kernel.display().to_string(),
         initrd_path: initrd.display().to_string(),
-        root_disk: Some(RootDisk {
-            path: rootfs.clone(),
-            format: gondolind::rootdisk::infer_format(&rootfs).into(),
-            read_only: false,
-            snapshot: false,
-            mode: Some(mode.clone()),
-            size: rootfs_size,
-        }),
-        memory: "1G".into(),
-        cpus: 2,
+        root_disk: Some(root_disk),
+        memory,
+        cpus,
         machine_type: None,
         accel: None,
         cpu: if krun || firecracker { None } else { env_opt("GONDOLIN_CPU") },
@@ -426,7 +483,9 @@ pub fn prepare_with_image(
     let user_paths: Vec<&str> = user.iter().map(|(p, _)| p.as_str()).collect();
     let mut table = user.clone();
     let ca = gondolind::mitm_ca::load_or_create(&mitm_dir(&env_opt))?;
-    if !user_paths.contains(&MITM_MOUNT) && !user_paths.contains(&ETC_MOUNT) {
+    // without a network the guest gets no MITM CA (like `netEnabled: false`)
+    if !common.net_disabled && !user_paths.contains(&MITM_MOUNT) && !user_paths.contains(&ETC_MOUNT)
+    {
         let mut pem = ca.cert_pem.clone();
         if !pem.ends_with('\n') {
             pem.push('\n');
@@ -482,16 +541,23 @@ pub fn prepare_with_image(
     });
 
     // --- network
-    let net = netcfg::compile(
-        common,
-        &netcfg::Context {
-            mitm_cert_pem: ca.cert_pem.clone(),
-            mitm_key_pem: ca.key_pem.clone(),
-            mac: DEFAULT_MAC.into(),
-            checksum_offload: krun,
-            env: &|name| env(name).ok(),
-        },
-    )?;
+    let net = if common.net_disabled {
+        if !common.secrets.is_empty() || !common.allowed_hosts.is_empty() {
+            return Err("network policy (hosts, secrets) needs the network enabled".into());
+        }
+        netcfg::Net { net: Json::Null, guest_env: Vec::new() }
+    } else {
+        netcfg::compile(
+            common,
+            &netcfg::Context {
+                mitm_cert_pem: ca.cert_pem.clone(),
+                mitm_key_pem: ca.key_pem.clone(),
+                mac: DEFAULT_MAC.into(),
+                checksum_offload: krun,
+                env: &|name| env(name).ok(),
+            },
+        )?
+    };
 
     // --- payload (buildNativeConfigure)
     let mut vm_json = gondolin_wire::ToValue::to_value(&vm);
@@ -500,7 +566,7 @@ pub fn prepare_with_image(
     if krun || firecracker {
         vm_json.remove("idle_pause_ms");
     }
-    let configure = gondolin_wire::value!({
+    let mut configure = gondolin_wire::value!({
         "vm": vm_json,
         "limits": {
             "max_stdin_bytes": 65536,
@@ -512,9 +578,13 @@ pub fn prepare_with_image(
         "vfs": vfs,
         "net": net.net,
     });
+    if common.net_disabled {
+        // no `net`: the daemon adds no network device
+        configure.remove("net");
+    }
     Ok(Prepared {
         configure,
-        env: net.guest_env,
+        env: crate::vm::merge_env(&net.guest_env, &common.guest_env),
         fuse_mount: FUSE_MOUNT.into(),
         fuse_binds: binds_of(&table),
         etc_mount_id,

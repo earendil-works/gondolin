@@ -29,7 +29,16 @@ pub struct SshCredentialSpec {
     pub passphrase: Option<String>,
 }
 
-/// Options shared by `bash` and `exec` (VM mode).
+/// A persistent root disk attached as is (`gondolin serve`'s `rootDisk`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDiskSpec {
+    pub path: String,
+    /// `raw` or `qcow2` (absent: from the file extension)
+    pub format: Option<String>,
+    pub read_only: bool,
+}
+
+/// Options shared by `bash` and `exec` (VM mode) and `serve`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommonOptions {
     pub mounts: Vec<MountSpec>,
@@ -60,6 +69,20 @@ pub struct CommonOptions {
     pub ssh_credentials: Vec<SshCredentialSpec>,
     /// print the configure payload instead of starting a VM
     pub print_configure: bool,
+    /// guest vCPUs (absent: 2; `serve`)
+    pub cpus: Option<u32>,
+    /// guest memory, qemu-style (`512M`, `2G`; absent: `1G`; `serve`)
+    pub memory: Option<String>,
+    /// root disk mode: `cow`, `readonly` or `memory` (absent: the image's; `serve`)
+    pub rootfs_mode: Option<String>,
+    /// persistent root disk instead of an overlay of the image (`serve`)
+    pub root_disk: Option<RootDiskSpec>,
+    /// no network device at all (`serve` `network.enabled: false`)
+    pub net_disabled: bool,
+    /// an empty `allowed_hosts` allows no host instead of every host (`serve`)
+    pub deny_unlisted_hosts: bool,
+    /// default environment of every command (`KEY=VALUE`; `serve`)
+    pub guest_env: Vec<String>,
 }
 
 /// `gondolin bash` arguments.
