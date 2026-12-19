@@ -399,7 +399,7 @@ and krun the daemon attaches the disk below a throwaway writable layer
 (QEMU's `snapshot=on`, a qcow2 overlay on krun), the guest's kernel replays
 the journal into that layer and the guest mounts its root read-only. The disk
 itself is never written, and the layer goes with the VM. A read-only VM cannot
-be checkpointed. Firecracker has no such layer: it refuses a read-only disk
+be checkpointed. A guest image older than this version ignores `ro` and mounts the root read-write over the layer (its writes are discarded with the VM). Firecracker has no such layer: it refuses a read-only disk
 whose journal needs replaying (boot it read-write once first). A block device
 given as the root disk is attached read-only as it is, so it must have been
 unmounted cleanly. `rootfs.mode: "readonly"` attaches the image's own rootfs,
