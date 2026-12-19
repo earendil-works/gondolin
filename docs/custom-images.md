@@ -258,11 +258,15 @@ That is why OCI examples still use:
 | `label` | string | `"gondolin-root"` | Filesystem volume label |
 | `sizeMb` | number | auto | Fixed size in MB (auto-calculated if omitted) |
 
-The root filesystem is ext4 with a journal, so a persistent root disk comes
-back consistent after its VM is killed or the host loses power: the guest's
-kernel replays the journal at the next boot. An automatically sized image
-gets a 16 MiB journal on top of the space its files need; with a fixed
-`sizeMb` mke2fs picks the journal size and it comes out of that size.
+The root filesystem is ext4 with a 16 MiB journal, so a persistent root disk
+comes back consistent after its VM is killed: the guest's kernel replays the
+journal at the next boot (see
+[Crashes and Journaling](./snapshots.md#crashes-and-journaling) for what that
+guarantees on each VMM). An automatically sized image gets the journal on top
+of the space its files need. A fixed `sizeMb` must hold the files and the
+journal and be at least 48 MiB; a smaller one is refused, and one too small
+for the files fails with mke2fs's error and that reason. `rootfs.size` grows a
+disk without growing its journal.
 
 ### Init Configuration
 

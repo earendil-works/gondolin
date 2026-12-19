@@ -100,7 +100,7 @@ when the daemon runs on a [remote machine](./remote.md).
 | `tmpfs` | `GuestTmpfsMounts` | built-in set | Same as `VMOptions.tmpfs` |
 | `rootDiskPath` | `string` | throwaway overlay | Use this disk image as `/dev/vda`; overrides `rootfs.mode` (*local*) ([Persistence and Snapshots](./snapshots.md)) |
 | `rootDiskFormat` | `"raw" \| "qcow2"` | `qcow2` with `rootDiskPath`, else `raw` | Root disk format (*local*) |
-| `rootDiskReadOnly` | `boolean` | `false` | Attach the root disk read-only (*local*) |
+| `rootDiskReadOnly` | `boolean` | `false` | Boot the root disk read-only; the disk is never written ([Crashes and Journaling](./snapshots.md#crashes-and-journaling)) (*local*) |
 | `rootDiskDeleteOnClose` | `boolean` | `false` | Delete `rootDiskPath` on `vm.close()` (*local*) |
 | `netEnabled` | `boolean` | `true` | Guest networking; `false` gives the guest no network (and no injected MITM CA) |
 | `netMac` | `string` | `02:00:00:00:00:01` | Guest MAC address |

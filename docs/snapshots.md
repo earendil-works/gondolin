@@ -305,7 +305,7 @@ the root disk (`/dev/vda`) instead of an overlay Gondolin creates;
 |---|---|
 | `sandbox.rootDiskPath` | disk image to attach |
 | `sandbox.rootDiskFormat` | `"raw"` or `"qcow2"` (default: from the file extension) |
-| `sandbox.rootDiskReadOnly` | attach read-only |
+| `sandbox.rootDiskReadOnly` | boot it read-only; the disk is never written (see [Crashes and Journaling](#crashes-and-journaling)) |
 | `sandbox.rootDiskDeleteOnClose` | delete the file when the VM closes (default `false`) |
 
 The disk must hold a root filesystem the image's kernel and init can boot,
@@ -379,22 +379,46 @@ created with `qemu-img create` (qcow2 versions 2 and 3) are fine.
 ### Crashes and Journaling
 
 Root filesystems of images built by Gondolin after 0.15.0 are journaled
-(ext4 with a journal). A VM that stops without unmounting its root, which
-includes `vm.close()` (it stops the VMM), a killed VMM and a host power loss,
-leaves the journal to be replayed: the next boot of the disk does that and
-finds the filesystem consistent. What the guest wrote but never flushed
-(`sync`, `fsync`) can still be lost; what was flushed is kept.
+(ext4 with a 16 MiB journal). A VM that stops without unmounting its root
+(which includes every `vm.close()`: it stops the VMM) leaves the journal to be
+replayed, and the next boot of the disk does that and finds the filesystem
+consistent. What the guest wrote but never flushed (`sync`, `fsync`) can be
+lost; what it flushed is kept, as far as the VMM passed the flush on to the
+host:
 
-A disk attached read-only (`sandbox.rootDiskReadOnly`, `rootfs.mode:
-"readonly"`) cannot replay its journal. The guest then mounts it without
-replaying (`noload`), so it sees the disk as of the guest's last flush, which
-is complete after a `sync`; booting the disk read-write once replays the
-journal.
+| VMM | a guest flush (`sync`, `fsync`) becomes | survives |
+|---|---|---|
+| QEMU | an `fsync` of the disk file on the host (`cache=writeback`) | a VMM crash; a host crash or power cut as far as the host's `fsync` reaches the drive |
+| krun on Linux | an `fsync` of the disk file | as QEMU |
+| krun on macOS | a flush of macOS's buffers, without asking the drive to flush its cache (libkrun's relaxed sync) | a VMM crash and a macOS crash; a power cut can lose what the drive had not written yet |
+| Firecracker | nothing (no flush support); writes reach the host's page cache | a VMM crash, not a host crash |
+
+**Read-only boots** (`sandbox.rootDiskReadOnly`) of such a disk see the
+filesystem as the guest last flushed it, `fsync`ed changes included: on QEMU
+and krun the daemon attaches the disk below a throwaway writable layer
+(QEMU's `snapshot=on`, a qcow2 overlay on krun), the guest's kernel replays
+the journal into that layer and the guest mounts its root read-only. The disk
+itself is never written, and the layer goes with the VM. A read-only VM cannot
+be checkpointed. Firecracker has no such layer: it refuses a read-only disk
+whose journal needs replaying (boot it read-write once first). A block device
+given as the root disk is attached read-only as it is, so it must have been
+unmounted cleanly. `rootfs.mode: "readonly"` attaches the image's own rootfs,
+which never needs a replay.
+
+The guest never mounts a root disk without replaying its journal (that would
+show stale or inconsistent contents) and never falls back to read-only: a
+disk whose journal cannot be replayed (corrupt, or read-only through an older
+`gondolind`) fails the boot, with the reason on the console
+(`sandbox.console: "stdio"`).
 
 Disks made from older images have no journal and still boot as before. To
 give one a journal, run `tune2fs -O has_journal /dev/vda` in the guest (the
 default image includes e2fsprogs) and boot the disk again; or run `tune2fs -O
-has_journal DISK` on the host on a raw disk that no VM is using.
+has_journal DISK` on the host on a raw disk that no VM is using. Added in the
+guest, the journal stays visible as a 16 MiB `/.journal` file, and the kernel
+warns `mounting unchecked fs, running e2fsck is recommended` until the next
+`e2fsck` (on the host: `e2fsck -f DISK` on a raw disk no VM is using) moves
+it into the filesystem's hidden journal inode.
 
 ## Gotchas
 
