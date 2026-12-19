@@ -30,6 +30,7 @@ const Config = struct {
 /// fields are ignored, so an older runner would silently drop them.
 const capabilities = [_][]const u8{
     "virtiofs-socket",
+    "no-tsi",
 };
 
 const DiskFormat = enum {
@@ -115,6 +116,15 @@ fn runVm(allocator: std.mem.Allocator, cfg: Config) !void {
 
     const vm_cfg = krun.krun_set_vm_config(ctx, cfg.cpus, cfg.memoryMiB);
     if (vm_cfg < 0) return krunError("krun_set_vm_config", vm_cfg);
+
+    // The guest's only network is the virtio-net device below (the daemon's
+    // mediated stack). libkrun otherwise adds an implicit vsock device with
+    // TSI (transparent socket impersonation) when no network device is
+    // added: the guest's AF_INET sockets then become unmediated sockets of
+    // this process on the host. Gondolin's guest channels are virtio-console
+    // ports and virtio-fs, not vsock, so the VM never gets a vsock device.
+    const vsock_rc = krun.krun_disable_implicit_vsock(ctx);
+    if (vsock_rc < 0) return krunError("krun_disable_implicit_vsock", vsock_rc);
 
     const kernel_path_z = try c_allocator.dupeSentinel(u8, cfg.kernelPath, 0);
     const initrd_path_z = try c_allocator.dupeSentinel(u8, cfg.initrdPath, 0);

@@ -64,6 +64,9 @@ pub extern fn krun_add_net_unixstream(
     features: u32,
     flags: u32,
 ) i32;
+/// no vsock device at all: without it libkrun adds one with TSI (the guest's
+/// inet sockets become host sockets) whenever no network device is added
+pub extern fn krun_disable_implicit_vsock(ctx_id: u32) i32;
 pub extern fn krun_add_virtio_console_multiport(ctx_id: u32) i32;
 pub extern fn krun_add_console_port_inout(
     ctx_id: u32,

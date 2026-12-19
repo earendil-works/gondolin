@@ -91,7 +91,11 @@ files change.
 - `--version`: `gondolin-krun-runner X.Y.Z`.
 - `--capabilities`: optional features, one per line; hosts check them before
   using the matching config fields. `virtiofs-socket`:
-  `virtioFsDeviceSocketPath` / `virtioFsDeviceTag`.
+  `virtioFsDeviceSocketPath` / `virtioFsDeviceTag`. `no-tsi`: the VM gets no
+  vsock device (`krun_disable_implicit_vsock`), so libkrun's TSI never turns
+  guest sockets into host sockets; without it libkrun enables TSI whenever no
+  network device is added. `gondolind` refuses to start a VM without a
+  network device on a runner that lacks it.
 
 Binary output:
 
