@@ -4,6 +4,38 @@ This expands the checklist in `AGENTS.md` ("Version Updates & Releases"). It
 covers the order of the steps, what each workflow publishes, and what the next
 release needs for virtio-fs.
 
+## npm trusted publishing
+
+The Release workflow publishes without an npm token: every package trusts
+GitHub Actions `earendil-works/gondolin`, workflow `release.yml` (OIDC,
+`id-token: write`). npm only accepts a trusted publisher for a package that
+already exists, so a new package (the `gondolin-native-*` packages before
+their first release, or any new platform package) has to be set up by hand
+once, before the tag:
+
+```bash
+npm login                                    # @earendil-works maintainer, 2FA
+scripts/npm-trusted-publishing.sh --dry-run  # what is missing
+scripts/npm-trusted-publishing.sh
+```
+
+For every package in `host/` and `packages/*`, the script publishes a
+deprecated placeholder `0.0.0` (same `os`/`cpu`, no files) if the name does
+not exist yet, then adds the GitHub Actions trusted publisher unless one is
+configured. It is idempotent and does not change a trusted publisher that
+points elsewhere; it reports it instead. 2FA prompts open in the browser; tick
+"skip two-factor authentication for the next 5 minutes" on the first one
+(each deprecation still asks). npm adds its own `0.0.0-stage` version to a new
+package and shows the placeholder only after a minute or two; if a
+deprecation fails because of that, run the script again. Needs npm 11.15 or
+newer (`npm trust`).
+
+The four `gondolin-native-*` packages were set up this way in December 2026
+(deprecated `0.0.0` placeholders); all seven packages trust `release.yml`.
+
+A package without a trusted publisher fails its `npm publish` in the Release
+workflow with `E404`/`ENEEDAUTH`; set it up and re-run the failed job.
+
 ## Before tagging
 
 1. **Bump versions.** Follow steps 1–5 in `AGENTS.md`:
@@ -27,7 +59,9 @@ release needs for virtio-fs.
      on qemu, plus krun on a krun host, from the installed packages
 
    It needs no credentials and touches nothing remote; packages come from
-   the npm registry. `--keep --out DIR` keeps the tarballs.
+   the npm registry. `--keep --out DIR` keeps the tarballs. It does not
+   check npm trusted publishing; when a release adds a package, run
+   `scripts/npm-trusted-publishing.sh` first (see above).
 3. **Checks.** Run `make check` (and `make test` if practical). Also run
    `actionlint` on `.github/workflows/*.yml`; see "Workflow validation"
    below.
