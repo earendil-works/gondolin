@@ -4,6 +4,8 @@ All notable changes to Gondolin are documented here.
 
 ## Unreleased
 
+- Security: on the krun backend a VM with `sandbox.netEnabled: false` (no network device) reached the host's network without any policy: libkrun adds an implicit vsock device with TSI (transparent socket impersonation) when no network device is attached, so the guest's TCP and UDP sockets became sockets of the runner process on the host (LAN addresses, public addresses, real DNS servers), although the guest had only `lo`. The krun runner now disables the implicit vsock (`krun_disable_implicit_vsock`; Gondolin's guest channels use virtio-console and virtio-fs) and reports a new `no-tsi` capability; the daemon refuses to start a krun VM without a network device on a runner that lacks it (a `sandbox.krunRunnerPath` or `GONDOLIN_KRUN_RUNNER` pointing at a 0.15.0 or older runner) instead of booting it with the host's network. VMs with a network device were not affected (libkrun adds no TSI next to one) and now never get a vsock device either.
+
 ## 0.15.0
 
 - Fix creating a symlink bypassing VFS hooks: `symlink` now runs the `before` hook and emits the `after` event like the other mutating operations, so a hook can deny it (the guest could previously create symlinks under names a path policy guards, such as `.git/commondir`, and a host tool following them). The hook context carries the link `target`. (#220)

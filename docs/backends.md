@@ -96,6 +96,11 @@ Two cases keep `qemu` as the default:
 - Published runner packages exist for macOS arm64 and Linux x86_64 only; on
   Linux arm64 build the runner with `make krun-runner` (or install
   `gondolin-krun-runner` on `PATH`)
+- The VM never gets a vsock device: libkrun would otherwise add one with
+  transparent socket impersonation (TSI) whenever no network device is
+  attached, handing the guest unmediated host sockets. A VM with
+  `netEnabled: false` refuses to start on a runner without the `no-tsi`
+  capability (`gondolin-krun-runner --capabilities`; runners up to 0.15.0)
 - macOS: the runner must be signed with the Hypervisor entitlement
   (`com.apple.security.hypervisor`); the SDK checks this before booting and
   fails with a clear error instead of a VM that never starts
