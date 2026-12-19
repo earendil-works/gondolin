@@ -11,6 +11,7 @@ import {
   type ErrorMessage,
   type ExecCommandMessage,
   type ExecResponseMessage,
+  type ExecSignalCommandMessage,
   type ExecWindowCommandMessage,
   type PtyResizeCommandMessage,
   type ServerMessage,
@@ -569,7 +570,8 @@ export class SessionIpcServer {
       message:
         | StdinCommandMessage
         | PtyResizeCommandMessage
-        | ExecWindowCommandMessage,
+        | ExecWindowCommandMessage
+        | ExecSignalCommandMessage,
     ): void => {
       const internalId = externalToInternal.get(message.id);
       if (internalId === undefined) {
@@ -667,6 +669,11 @@ export class SessionIpcServer {
       }
 
       if (message.type === "exec_window") {
+        forwardMappedIdMessage(message);
+        return;
+      }
+
+      if (message.type === "exec_signal") {
         forwardMappedIdMessage(message);
         return;
       }

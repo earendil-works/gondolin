@@ -510,7 +510,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                 }
                 ctx.engine.send("exec", &crate::configure::json_to_cbor(&payload)).await;
             }
-            "stdin" | "pty_resize" | "exec_window" => {
+            "stdin" | "pty_resize" | "exec_window" | "exec_signal" => {
                 let internal = ext_id.and_then(|e| map.lock().unwrap().0.get(&e).copied());
                 let (Some(internal), Some(c)) = (internal, client) else {
                     send_json(error_json("unknown_id", "request id not found", ext_id));
