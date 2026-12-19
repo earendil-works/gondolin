@@ -71,6 +71,7 @@ pub fn flags(common: &CommonOptions) -> Result<NetFlags, String> {
     });
     Ok(NetFlags {
         allow_hosts: common.allowed_hosts.clone(),
+        deny_unlisted: false,
         secrets: common
             .secrets
             .iter()

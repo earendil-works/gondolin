@@ -80,6 +80,9 @@ gondolin_wire::wire_struct! {
 pub struct NetFlags {
     /// `--allow-host`
     pub allow_hosts: Vec<String> = Default::default(),
+    /// an empty `allow_hosts` allows no host instead of every host
+    /// (`createHttpHooks({ allowedHosts: [] })`, `gondolin serve`)
+    pub deny_unlisted: bool = Default::default(),
     /// `--host-secret`
     pub secrets: Vec<SecretFlag> = Default::default(),
     /// `--secret-marker-env` (absent: `GONDOLIN_SECRET`, empty: not exposed)
@@ -147,7 +150,8 @@ pub fn compile_cli_net(flags: &NetFlags, ctx: &CompileCtx) -> Result<CompiledNet
     // --- buildVmOptions: --allow-host / --host-secret → createHttpHooks
     let mut guest_env = BTreeMap::new();
     let mut secret_marker_env = None;
-    let rules = if !flags.allow_hosts.is_empty() || !flags.secrets.is_empty() {
+    let rules = if !flags.allow_hosts.is_empty() || !flags.secrets.is_empty() || flags.deny_unlisted
+    {
         Some(http_rules(flags, &mut guest_env, &mut secret_marker_env)?)
     } else {
         None
@@ -347,7 +351,7 @@ fn http_rules(
         })
         .collect();
     let configured = if flags.allow_hosts.is_empty() {
-        vec!["*".to_string()]
+        if flags.deny_unlisted { Vec::new() } else { vec!["*".to_string()] }
     } else {
         unique_hosts(&flags.allow_hosts)
     };

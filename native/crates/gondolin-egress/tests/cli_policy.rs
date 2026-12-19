@@ -93,3 +93,24 @@ fn compiled_payload_decodes_as_the_daemon_config() {
         gondolin_wire::from_value(&compiled.net["stack"]).unwrap();
     assert_eq!(stack.dns.synthetic_host_mapping, gondolin_netstack::SyntheticHostMapping::PerHost);
 }
+
+#[test]
+fn deny_unlisted_with_no_hosts_allows_none() {
+    let open = compile_cli_net(&NetFlags::default(), &CompileCtx::default()).unwrap();
+    let config: gondolin_proto::net::NetConfig = gondolin_wire::from_value(&open.net).unwrap();
+    assert!(config.policy.rules.is_none(), "no flags: no HTTP policy");
+
+    let flags = NetFlags { deny_unlisted: true, ..NetFlags::default() };
+    let compiled = compile_cli_net(&flags, &CompileCtx::default()).unwrap();
+    let config: gondolin_proto::net::NetConfig = gondolin_wire::from_value(&compiled.net).unwrap();
+    assert!(config.policy.rules.unwrap().allowed_hosts.is_empty());
+
+    let flags = NetFlags {
+        deny_unlisted: true,
+        allow_hosts: vec!["example.com".into()],
+        ..NetFlags::default()
+    };
+    let compiled = compile_cli_net(&flags, &CompileCtx::default()).unwrap();
+    let config: gondolin_proto::net::NetConfig = gondolin_wire::from_value(&compiled.net).unwrap();
+    assert_eq!(config.policy.rules.unwrap().allowed_hosts, vec!["example.com".to_string()]);
+}
