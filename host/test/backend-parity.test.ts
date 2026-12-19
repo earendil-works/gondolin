@@ -333,11 +333,8 @@ for (const backend of backends) {
     timeout: timeoutMs,
   }, async (t) => {
     if (await skipIfBackendUnavailable(t, backend)) return;
-    const lan = hostLanAddress();
-    if (!lan) {
-      t.skip("host has no non-loopback IPv4 address");
-      return;
-    }
+    // without a LAN address the canary is probed through a TEST-NET address
+    const lan = hostLanAddress() ?? "203.0.113.1";
     const canary = await startCanaryServer(t);
 
     const vm = await VM.create({
@@ -352,15 +349,19 @@ for (const backend of backends) {
     const result = await vm.exec([
       "/bin/sh",
       "-c",
-      `ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1; echo "exit $?"`,
+      `ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1; echo "exit $?"; echo "virtio: $(cat /sys/bus/virtio/devices/*/device | tr '\\n' ' ')"`,
     ]);
     const lines = result.stdout.trim().split("\n");
     assert.equal(lines[0]?.trim(), "lo", result.stdout);
+    // virtio device id 0x0013: vsock, the device libkrun's TSI rides on
+    assert.doesNotMatch(result.stdout, /0x0013/, result.stdout);
     assert.match(result.stdout, /canary 000/, result.stdout);
     assert.doesNotMatch(result.stdout, /exit 0/, result.stdout);
     assert.equal(canary.connections(), 0, "guest reached the host's network");
   });
 
+  // policy smoke next to the network device (libkrun never added TSI
+  // there); also checks that no vsock device appears
   test(`backend parity (${backend}): denied hosts stay denied next to the network device`, {
     timeout: timeoutMs,
   }, async (t) => {
@@ -387,9 +388,10 @@ for (const backend of backends) {
     const result = await vm.exec([
       "/bin/sh",
       "-c",
-      `curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1`,
+      `curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1; echo "virtio: $(cat /sys/bus/virtio/devices/*/device | tr '\\n' ' ')"`,
     ]);
     assert.match(result.stdout, /canary 403/, result.stdout);
+    assert.doesNotMatch(result.stdout, /0x0013/, result.stdout);
     assert.equal(canary.connections(), 0, "guest bypassed the network policy");
   });
 
