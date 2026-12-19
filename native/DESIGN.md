@@ -618,7 +618,17 @@ EOF on a pipe from the daemon). `configure` carries:
   selection and the default console are computed by the daemon for its own
   host (`gondolind --qemu-args` prints them for a JSON config). `krun` writes the
   `gondolin-krun-runner` JSON config into the socket directory (empty initrd
-  generated when needed).
+  generated when needed). **No TSI on krun**: the runner never gives the VM
+  libkrun's implicit vsock (`krun_disable_implicit_vsock`), whose TSI
+  (transparent socket impersonation) libkrun enables whenever no network
+  device is added and which turns the guest's inet sockets into unmediated
+  sockets of the runner. For a VM without a network device the daemon
+  refuses runners that lack the `no-tsi` capability (`--capabilities`, probed
+  with a 5 s bound) and starts the runner with `--config-no-tsi <path>`, an
+  argument older runners reject, so a runner swapped after the probe cannot
+  boot it with TSI either. `hello.features` lists `krun.no_tsi`, and the TS
+  controller refuses a krun VM without a network on a daemon that lacks it
+  (a remote daemon older than the SDK would boot it with TSI).
 - Paths or selector: `vm.image` (`name:tag`, build id, directory; empty string
   = default image) is resolved by the daemon with `gondolin-assets` (shared
   cache with the SDK, downloads from the builtin registry; progress as

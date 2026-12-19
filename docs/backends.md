@@ -100,7 +100,9 @@ Two cases keep `qemu` as the default:
   transparent socket impersonation (TSI) whenever no network device is
   attached, handing the guest unmediated host sockets. A VM with
   `netEnabled: false` refuses to start on a runner without the `no-tsi`
-  capability (`gondolin-krun-runner --capabilities`; runners up to 0.15.0)
+  capability (`gondolin-krun-runner --capabilities`; runner packages up to
+  0.15.0, whose runner reports version 0.2.0) and on a daemon without the
+  `krun.no_tsi` feature
 - macOS: the runner must be signed with the Hypervisor entitlement
   (`com.apple.security.hypervisor`); the SDK checks this before booting and
   fails with a clear error instead of a VM that never starts

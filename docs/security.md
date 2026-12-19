@@ -137,6 +137,14 @@ This is what Gondolin actually enforces.
       and `vhost-user-fs` when the daemon serves the VFS over virtio-fs;
       guest RAM then lives in a shared memory backend that the daemon maps)
     - the root filesystem is attached as a copy-on-write disk (qcow2 overlay, or QEMU's snapshot mode) so writes do not persist to the base image
+- The krun runner never gives the VM a vsock device: libkrun would otherwise
+  add one with transparent socket impersonation (TSI) whenever the VM has no
+  network device, turning the guest's sockets into the runner's own host
+  sockets without any policy. For a VM without a network
+  (`netEnabled: false`) the daemon refuses runners that lack the `no-tsi`
+  capability and starts the runner with an argument older runners reject,
+  and the SDK refuses such a VM on a daemon that does not announce this
+  check (`krun.no_tsi`, for remote daemons older than the SDK).
 
 **Guarantee:** absent a VMM (libkrun or QEMU) escape, guest processes cannot directly access the
 *host kernel, host memory, or host filesystem.

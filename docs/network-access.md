@@ -389,9 +389,11 @@ To keep the interface but deny all mediated HTTP(S), use
 
 On krun the VM also gets no vsock device, so libkrun's transparent socket
 impersonation (TSI, which turns the guest's sockets into host sockets) is off
-whether or not a network device is attached. krun runners from 0.15.0 and
-earlier left TSI on without a network device; the daemon refuses to start such
-a VM on a runner that lacks the `no-tsi` capability.
+whether or not a network device is attached. The krun runner packages up to
+0.15.0 left TSI on without a network device: the daemon refuses to start such
+a VM on a runner that lacks the `no-tsi` capability
+(`gondolin-krun-runner --capabilities`), and the SDK refuses it on a daemon
+older than this check (upgrade `gondolind` on a remote machine too).
 
 ## Debugging
 
