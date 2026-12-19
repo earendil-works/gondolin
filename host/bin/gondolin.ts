@@ -33,6 +33,7 @@ import {
   getTrufflehogStatus,
 } from "../src/build/trufflehog.ts";
 import { attachTty } from "../src/utils/tty-attach.ts";
+import { STDIN_HIGH_WATER_BYTES } from "../src/exec.ts";
 import {
   getDefaultBuildConfig,
   serializeBuildConfig,
@@ -82,6 +83,8 @@ type Command = {
 
 type ExecArgs = {
   sock?: string;
+  /** stream this process's stdin to the command (socket mode, one command) */
+  stdin?: boolean;
   commands: Command[];
   common: CommonOptions;
 };
@@ -446,6 +449,12 @@ function execUsage() {
   console.log();
   console.log(
     "  --sock PATH|ID uses a Gondolin session IPC socket path or session id.",
+  );
+  console.log(
+    "  --stdin        streams stdin to the command (with --sock, one command).",
+  );
+  console.log(
+    "  The command is killed with what it started when this process goes away.",
   );
   console.log("Use -- to pass a command and its arguments directly.");
   console.log("Arguments apply to the most recent --cmd.");
@@ -1408,6 +1417,9 @@ function parseExecArgs(argv: string[]): ExecArgs {
         case "--sock":
           args.sock = optionArgs[++i];
           break;
+        case "--stdin":
+          args.stdin = true;
+          break;
         case "--env":
           current.env.push(optionArgs[++i]);
           break;
@@ -1447,6 +1459,9 @@ function parseExecArgs(argv: string[]): ExecArgs {
     switch (arg) {
       case "--sock":
         args.sock = argv[++i];
+        break;
+      case "--stdin":
+        args.stdin = true;
         break;
       case "--cmd":
         current = { cmd: argv[++i], argv: [], env: [], id: nextId++ };
@@ -1605,18 +1620,56 @@ async function runExecVm(args: ExecArgs) {
 }
 
 const EXEC_OUTPUT_WINDOW_BYTES = 1024 * 1024;
+/** stdin message size of `exec --sock --stdin` in `bytes` */
+const STDIN_CHUNK_BYTES = 64 * 1024;
 
 function runExecSocket(args: ExecArgs, sockPath: string) {
   // The session socket uses the 5-byte framed JSON/binary IPC protocol, not virtio CBOR.
+  // The session kills a command whose client disconnects, so exiting (or
+  // being killed) also stops what this process started in the VM.
   let currentIndex = 0;
   let inflightId: number | null = null;
   let exitCode = 0;
   let closing = false;
+  // stdin handed to the session and not yet acknowledged, in `bytes`
+  let stdinPending = 0;
+  let stdinPaused = false;
+
+  const stopStdin = () => {
+    if (!args.stdin) return;
+    process.stdin.off("data", onStdinData);
+    process.stdin.off("end", onStdinEnd);
+    // nothing more to forward; a pending read must not keep this process up
+    process.stdin.destroy();
+  };
+
+  const onStdinData = (chunk: Buffer) => {
+    if (closing || inflightId === null) return;
+    for (let off = 0; off < chunk.length; off += STDIN_CHUNK_BYTES) {
+      const part = chunk.subarray(off, off + STDIN_CHUNK_BYTES);
+      client.send({
+        type: "stdin",
+        id: inflightId,
+        data: part.toString("base64"),
+      });
+      stdinPending += part.length;
+    }
+    if (stdinPending >= STDIN_HIGH_WATER_BYTES && !stdinPaused) {
+      stdinPaused = true;
+      process.stdin.pause();
+    }
+  };
+
+  const onStdinEnd = () => {
+    if (closing || inflightId === null) return;
+    client.send({ type: "stdin", id: inflightId, eof: true });
+  };
 
   const finish = (code?: number) => {
     if (code !== undefined && exitCode === 0) exitCode = code;
     if (closing) return;
     closing = true;
+    stopStdin();
     process.exitCode = exitCode;
     client.close();
   };
@@ -1636,9 +1689,15 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
       ...(payload.argv ? { argv: payload.argv } : {}),
       ...(payload.env ? { env: payload.env } : {}),
       ...(payload.cwd ? { cwd: payload.cwd } : {}),
+      ...(args.stdin ? { stdin: true } : {}),
       stdout_window: EXEC_OUTPUT_WINDOW_BYTES,
       stderr_window: EXEC_OUTPUT_WINDOW_BYTES,
     });
+    if (args.stdin) {
+      process.stdin.on("data", onStdinData);
+      process.stdin.on("end", onStdinEnd);
+      process.stdin.resume();
+    }
   };
 
   const client = connectToSession(sockPath, {
@@ -1648,8 +1707,18 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
     onJson(message: ServerMessage) {
       if (closing) return;
       if (message.type === "status") return;
+      if (message.type === "stdin_ack") {
+        if (message.id !== inflightId) return;
+        stdinPending = Math.max(0, stdinPending - (Number(message.bytes) || 0));
+        if (stdinPaused && stdinPending < STDIN_HIGH_WATER_BYTES) {
+          stdinPaused = false;
+          process.stdin.resume();
+        }
+        return;
+      }
       if (message.type === "exec_response") {
         if (inflightId === null || message.id !== inflightId) return;
+        stopStdin();
         const code = message.exit_code ?? 1;
         const signal = message.signal;
         if (signal !== undefined) {
@@ -1667,6 +1736,13 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
       }
       if (message.type === "error") {
         if (message.id !== undefined && message.id !== inflightId) return;
+        // advisory: the session queued too much stdin; the ack resumes it
+        if (
+          message.code === "stdin_backpressure" ||
+          message.code === "stdin_chunk_too_large"
+        ) {
+          return;
+        }
         console.error(`error ${message.code}: ${message.message}`);
         finish(1);
         return;
@@ -1723,6 +1799,11 @@ async function runExec(argv: string[] = process.argv.slice(2)) {
 
   if (args.commands.length === 0 && !args.common.printConfigure) {
     execUsage();
+    process.exit(1);
+  }
+
+  if (args.stdin && (!args.sock || args.commands.length !== 1)) {
+    console.error("--stdin requires --sock and exactly one command");
     process.exit(1);
   }
 

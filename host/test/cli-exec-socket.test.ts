@@ -100,6 +100,27 @@ test("cli exec --sock rejects unknown session ids", async () => {
   assert.match(result.stderr, /session not found or not running/);
 });
 
+test("cli exec --stdin requires --sock and one command", async () => {
+  const noSock = await runCli(["exec", "--stdin", "--", "cat"]);
+  assert.equal(noSock.status, 1);
+  assert.match(
+    noSock.stderr,
+    /--stdin requires --sock and exactly one command/,
+  );
+  const two = await runCli([
+    "exec",
+    "--sock",
+    "/nonexistent.sock",
+    "--stdin",
+    "--cmd",
+    "cat",
+    "--cmd",
+    "true",
+  ]);
+  assert.equal(two.status, 1);
+  assert.match(two.stderr, /--stdin requires --sock and exactly one command/);
+});
+
 test("cli exec --sock reports connect failures", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
   const socketPath = path.join(dir, "missing.sock");

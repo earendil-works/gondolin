@@ -96,6 +96,8 @@ pub struct ExecArgs {
     pub commands: Vec<ExecCommand>,
     /// session id or socket path (socket mode)
     pub sock: Option<String>,
+    /// stream this process's stdin to the command (socket mode, one command)
+    pub stdin: bool,
 }
 
 /// Why parsing stopped.
@@ -595,6 +597,11 @@ pub fn parse_exec(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Resu
                 continue;
             }
             let value = options.get(i + 1).cloned();
+            if options[i] == "--stdin" {
+                out.stdin = true;
+                i += 1;
+                continue;
+            }
             match options[i].as_str() {
                 "--sock" => out.sock = value,
                 "--env" => current.env.extend(value),
@@ -623,6 +630,11 @@ pub fn parse_exec(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Resu
         if arg == "--sock" {
             out.sock = value;
             i += 2;
+            continue;
+        }
+        if arg == "--stdin" {
+            out.stdin = true;
+            i += 1;
             continue;
         }
         if arg == "--cmd" {
@@ -845,6 +857,13 @@ mod tests {
             parse_exec(&v(&["--",]), &no_env).unwrap_err(),
             ParseError::Usage("missing command after --".into())
         );
+
+        let a = parse_exec(&v(&["--sock", "abc", "--stdin", "--", "cat"]), &no_env).unwrap();
+        assert!(a.stdin);
+        assert_eq!((a.sock.as_deref(), a.commands[0].cmd.as_str()), (Some("abc"), "cat"));
+        let a = parse_exec(&v(&["--stdin", "--sock", "abc", "--cmd", "cat"]), &no_env).unwrap();
+        assert!(a.stdin && a.commands.len() == 1);
+        assert!(!parse_exec(&v(&["--sock", "abc", "--", "cat"]), &no_env).unwrap().stdin);
     }
 
     #[test]

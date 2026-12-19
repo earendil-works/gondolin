@@ -9,6 +9,7 @@ use crate::configure;
 use crate::registry::{IpcClient, ServerMessage, next_message, resolve_socket};
 use crate::session::{Session, label};
 use crate::vm::{ExecEvent, ExecRequest};
+use gondolind::util::{Either, select2};
 
 /// `EXEC_OUTPUT_WINDOW_BYTES`
 const SOCKET_WINDOW_BYTES: u32 = 1024 * 1024;
@@ -20,6 +21,10 @@ pub async fn run(argv: Vec<String>) -> i32 {
     };
     if args.commands.is_empty() && !args.common.print_configure {
         println!("{}", usage::exec());
+        return 1;
+    }
+    if args.stdin && (args.sock.is_none() || args.commands.len() != 1) {
+        eprintln!("--stdin requires --sock and exactly one command");
         return 1;
     }
     if let Some(sock) = &args.sock {
@@ -127,14 +132,68 @@ async fn run_vm(args: &ExecArgs) -> i32 {
     code
 }
 
+/// stdin message size of `exec --sock --stdin` in `bytes` (the daemon's
+/// default `max_stdin_bytes`)
+const STDIN_CHUNK_BYTES: usize = 64 * 1024;
+/// Unacknowledged stdin above which reading stdin waits, in `bytes`
+/// (`STDIN_HIGH_WATER_BYTES`)
+const STDIN_HIGH_WATER_BYTES: u64 = 1024 * 1024;
+
+async fn send(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    msg: &gondolin_wire::Value,
+) -> Result<(), String> {
+    crate::registry::write_client_frame(writer, msg).await.map_err(|e| e.to_string())
+}
+
+/// This process's stdin in chunks (`None`: end of input), read on a thread.
+fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<Option<Vec<u8>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; STDIN_CHUNK_BYTES];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.blocking_send(None);
+                    return;
+                }
+                Ok(n) => {
+                    if tx.blocking_send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Socket mode. The session kills a command whose client disconnects, so
+/// this process exiting (or being killed) also stops the command and what it
+/// started in the VM.
 async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
-    let mut client = match IpcClient::connect(path).await {
+    let client = match IpcClient::connect(path).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("socket error: {e}");
             return 1;
         }
     };
+    let IpcClient { mut writer, mut reader } = client;
+    // a reader task keeps frames whole (reads are not cancelled by `select!`)
+    let (msg_tx, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let next = next_message(&mut reader).await;
+            let end = !matches!(next, Ok(Some(_)));
+            if msg_tx.send(next).is_err() || end {
+                return;
+            }
+        }
+    });
+    let mut stdin = args.stdin.then(spawn_stdin_reader);
     let mut exit_code = 0;
     for command in &args.commands {
         let mut msg =
@@ -148,14 +207,46 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
         if let Some(cwd) = &command.cwd {
             msg["cwd"] = gondolin_wire::value!(cwd);
         }
+        if stdin.is_some() {
+            msg["stdin"] = true.into();
+        }
         msg["stdout_window"] = SOCKET_WINDOW_BYTES.into();
         msg["stderr_window"] = SOCKET_WINDOW_BYTES.into();
-        if let Err(e) = client.send(&msg).await {
+        if let Err(e) = send(&mut writer, &msg).await {
             eprintln!("socket error: {e}");
             return 1;
         }
+        // stdin handed to the session and not acknowledged yet, in `bytes`
+        let mut stdin_pending: u64 = 0;
         loop {
-            match next_message(&mut client.reader).await {
+            let reading = stdin.is_some() && stdin_pending < STDIN_HIGH_WATER_BYTES;
+            let next = if reading {
+                let rx = stdin.as_mut().unwrap();
+                match select2(messages.recv(), rx.recv()).await {
+                    Either::Left(m) => m.unwrap_or(Ok(None)),
+                    Either::Right(chunk) => {
+                        let out = match chunk.flatten() {
+                            Some(data) => {
+                                stdin_pending += data.len() as u64;
+                                let data = gondolin_wire::base64::encode(&data);
+                                gondolin_wire::value!({ "type": "stdin", "id": command.id, "data": data })
+                            }
+                            None => {
+                                stdin = None;
+                                gondolin_wire::value!({ "type": "stdin", "id": command.id, "eof": true })
+                            }
+                        };
+                        if let Err(e) = send(&mut writer, &out).await {
+                            eprintln!("socket error: {e}");
+                            return if exit_code == 0 { 1 } else { exit_code };
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                messages.recv().await.unwrap_or(Ok(None))
+            };
+            match next {
                 Ok(Some(ServerMessage::Output { id, stdout, data })) if id == command.id => {
                     let key = if stdout { "stdout" } else { "stderr" };
                     if stdout {
@@ -164,12 +255,18 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                     } else {
                         let _ = std::io::stderr().lock().write_all(&data);
                     }
-                    let _ = client
-                        .send(&gondolin_wire::value!({ "type": "exec_window", "id": id, (key): data.len() }))
-                        .await;
+                    let _ = send(
+                        &mut writer,
+                        &gondolin_wire::value!({ "type": "exec_window", "id": id, (key): data.len() }),
+                    )
+                    .await;
                 }
                 Ok(Some(ServerMessage::Output { .. })) => {}
                 Ok(Some(ServerMessage::Json(v))) => match v["type"].as_str() {
+                    Some("stdin_ack") if v["id"].as_u64() == Some(command.id.into()) => {
+                        let acked = v["bytes"].as_u64().unwrap_or(0);
+                        stdin_pending = stdin_pending.saturating_sub(acked);
+                    }
                     Some("exec_response") if v["id"].as_u64() == Some(command.id.into()) => {
                         if let Some(sig) = v.get("signal").filter(|s| !s.is_null()) {
                             eprintln!("process exited due to signal {sig}");
@@ -182,6 +279,13 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                     }
                     Some("error") => {
                         if v.get("id").is_some_and(|id| id.as_u64() != Some(command.id.into())) {
+                            continue;
+                        }
+                        // advisory: too much queued stdin; the ack resumes it
+                        if matches!(
+                            v["code"].as_str(),
+                            Some("stdin_backpressure" | "stdin_chunk_too_large")
+                        ) {
                             continue;
                         }
                         eprintln!(
