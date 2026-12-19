@@ -32,7 +32,9 @@ function writeMke2fsStubBody(): string {
     "  shift || true",
     "done",
     '[ -n "$img" ]',
-    ': > "$img"',
+    // an ext4 superblock whose s_feature_compat says has_journal
+    'head -c 1116 /dev/zero > "$img"',
+    "printf '\\004\\000\\000\\000' >> \"$img\"",
   ].join("\n");
 }
 
@@ -106,7 +108,7 @@ test("rootfs image: applies OCI ownership metadata with debugfs for non-root bui
       imagePath,
       rootfsDir,
       "gondolin-root",
-      16,
+      64,
       ownershipEntries,
     );
 
@@ -181,7 +183,7 @@ test("rootfs image: ignores large debugfs stdout while applying OCI ownership me
       imagePath,
       rootfsDir,
       "gondolin-root",
-      16,
+      64,
       ownershipEntries,
     );
 
@@ -243,7 +245,7 @@ test("rootfs image: includes debugfs stderr when ownership metadata fails", () =
           imagePath,
           rootfsDir,
           "gondolin-root",
-          16,
+          64,
           ownershipEntries,
         ),
       /debugfs ownership write failed/,

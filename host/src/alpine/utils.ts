@@ -168,18 +168,41 @@ export function findMke2fs(): string {
 }
 
 /**
- * Journal size of an automatically sized rootfs image in `MiB` (mke2fs's own
- * default for a filesystem of a few hundred MiB); added on top of the space
- * the files need
+ * Journal size of every rootfs image in `MiB` (mke2fs's own default for a
+ * filesystem of a few hundred MiB); an automatically sized image gets it on
+ * top of the space its files need, a fixed size must hold it
  */
 export const ROOTFS_JOURNAL_MB = 16;
 
 /**
+ * Smallest fixed rootfs size in `MiB`: the journal plus 32 MiB (mke2fs
+ * refuses a journal of half the filesystem or more)
+ */
+export const ROOTFS_MIN_FIXED_MB = ROOTFS_JOURNAL_MB + 32;
+
+/** `s_feature_compat` of the ext4 superblock at `bytes` 1024 */
+const EXT4_FEATURE_COMPAT_OFFSET = 1024 + 0x5c;
+const EXT4_COMPAT_HAS_JOURNAL = 0x4;
+
+/** Whether the ext4 image at `imagePath` has a journal (its superblock) */
+export function ext4HasJournal(imagePath: string): boolean {
+  const fd = fs.openSync(imagePath, "r");
+  try {
+    const buf = Buffer.alloc(4);
+    fs.readSync(fd, buf, 0, 4, EXT4_FEATURE_COMPAT_OFFSET);
+    return (buf.readUInt32LE(0) & EXT4_COMPAT_HAS_JOURNAL) !== 0;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * Create an ext4 rootfs image from a directory tree.
  *
- * The filesystem has a journal, so a persistent root disk survives a crash
- * or power loss of the host or the VMM: the guest's kernel replays the
- * journal at the next mount instead of finding half-written metadata.
+ * The filesystem has a 16 MiB journal, so a persistent root disk survives a
+ * crash of its VMM (and of the host as far as the VMM's flushes reach the
+ * disk): the guest's kernel replays the journal at the next mount instead of
+ * finding half-written metadata.
  */
 export function createRootfsImage(
   mkfsCmd: string,
@@ -190,42 +213,60 @@ export function createRootfsImage(
   ownershipEntries: RootfsOwnershipEntry[] = [],
 ): void {
   let sizeMb: number;
-  // a fixed size keeps mke2fs's default journal size for that size
-  let journalArgs: string[] = [];
 
   if (fixedSizeMb !== undefined) {
+    if (fixedSizeMb < ROOTFS_MIN_FIXED_MB) {
+      throw new Error(
+        `rootfs.sizeMb ${fixedSizeMb} is too small: the root filesystem holds a ${ROOTFS_JOURNAL_MB} MiB journal, so it needs at least ${ROOTFS_MIN_FIXED_MB} MiB`,
+      );
+    }
     sizeMb = fixedSizeMb;
   } else {
     const sizeKb = getDirSizeKb(sourceDir);
     const paddedKb = sizeKb + Math.floor(sizeKb / 5) + 65536;
     sizeMb = Math.ceil(paddedKb / 1024) + ROOTFS_JOURNAL_MB;
-    journalArgs = ["-J", `size=${ROOTFS_JOURNAL_MB}`];
   }
 
-  execFileSync(
-    mkfsCmd,
-    [
-      "-t",
-      "ext4",
-      "-d",
-      sourceDir,
-      "-L",
-      label,
-      "-m",
-      "0",
-      "-O",
-      "has_journal",
-      ...journalArgs,
-      "-E",
-      "lazy_itable_init=0,lazy_journal_init=0",
-      "-b",
-      "4096",
-      "-F",
-      imagePath,
-      `${sizeMb}M`,
-    ],
-    { stdio: "pipe" },
-  );
+  try {
+    execFileSync(
+      mkfsCmd,
+      [
+        "-t",
+        "ext4",
+        "-d",
+        sourceDir,
+        "-L",
+        label,
+        "-m",
+        "0",
+        "-J",
+        `size=${ROOTFS_JOURNAL_MB}`,
+        "-E",
+        "lazy_itable_init=0,lazy_journal_init=0",
+        "-b",
+        "4096",
+        "-F",
+        imagePath,
+        `${sizeMb}M`,
+      ],
+      { stdio: "pipe" },
+    );
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? "").trim();
+    const hint =
+      fixedSizeMb !== undefined
+        ? ` (rootfs.sizeMb ${fixedSizeMb} must hold the files and a ${ROOTFS_JOURNAL_MB} MiB journal)`
+        : "";
+    throw new Error(
+      `mke2fs failed${hint}: ${stderr || (err as Error).message}`,
+    );
+  }
+  // mke2fs can leave the journal out of a filesystem too small for it
+  if (!ext4HasJournal(imagePath)) {
+    throw new Error(
+      `mke2fs made ${imagePath} without a journal (${sizeMb} MiB is too small for a ${ROOTFS_JOURNAL_MB} MiB journal)`,
+    );
+  }
 
   applyOwnershipMetadataToRootfsImage(
     mkfsCmd,
