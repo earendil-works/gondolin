@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { createHttpHooks } from "../src/http/hooks.ts";
 import { VM } from "../src/vm/core.ts";
 import { MemoryProvider } from "../src/vfs/node/index.ts";
 import {
@@ -171,6 +175,42 @@ function hasSshClient(): boolean {
 
 const skipIfNoSshClient = !hasSshClient();
 
+/** The host's first non-loopback IPv4 address, or null without one. */
+function hostLanAddress(): string | null {
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const addr of addrs ?? []) {
+      if (addr.family === "IPv4" && !addr.internal) return addr.address;
+    }
+  }
+  return null;
+}
+
+/**
+ * An HTTP server on all host interfaces that counts the connections it gets,
+ * for proving that a guest cannot reach the host's network.
+ */
+async function startCanaryServer(t: test.TestContext) {
+  let connections = 0;
+  const server = http.createServer((_req, res) => {
+    res.end("canary\n");
+  });
+  server.on("connection", () => {
+    connections += 1;
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "0.0.0.0", () => resolve());
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return {
+    port: (server.address() as AddressInfo).port,
+    connections: () => connections,
+  };
+}
+
 test.after(() => {
   scheduleForceExit();
 });
@@ -285,6 +325,72 @@ for (const backend of backends) {
 
     assert.equal(result.exitCode, 0, result.stderr);
     assert.equal(result.stdout.trim(), "network-ok");
+  });
+
+  // krun regression: libkrun's implicit vsock with TSI turned the guest's
+  // inet sockets into unmediated host sockets when no network device was added
+  test(`backend parity (${backend}): netEnabled false gives the guest no network`, {
+    timeout: timeoutMs,
+  }, async (t) => {
+    if (await skipIfBackendUnavailable(t, backend)) return;
+    const lan = hostLanAddress();
+    if (!lan) {
+      t.skip("host has no non-loopback IPv4 address");
+      return;
+    }
+    const canary = await startCanaryServer(t);
+
+    const vm = await VM.create({
+      startTimeoutMs: backendStartTimeoutMs,
+      sandbox: { ...backendSandboxOptions(backend), netEnabled: false },
+    });
+
+    t.after(async () => {
+      await vm.close();
+    });
+
+    const result = await vm.exec([
+      "/bin/sh",
+      "-c",
+      `ip -o link | cut -d: -f2 | tr -d ' ' | tr '\\n' ' '; echo; curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1; echo "exit $?"`,
+    ]);
+    const lines = result.stdout.trim().split("\n");
+    assert.equal(lines[0]?.trim(), "lo", result.stdout);
+    assert.match(result.stdout, /canary 000/, result.stdout);
+    assert.doesNotMatch(result.stdout, /exit 0/, result.stdout);
+    assert.equal(canary.connections(), 0, "guest reached the host's network");
+  });
+
+  test(`backend parity (${backend}): denied hosts stay denied next to the network device`, {
+    timeout: timeoutMs,
+  }, async (t) => {
+    if (await skipIfBackendUnavailable(t, backend)) return;
+    const lan = hostLanAddress();
+    if (!lan) {
+      t.skip("host has no non-loopback IPv4 address");
+      return;
+    }
+    const canary = await startCanaryServer(t);
+    const { httpHooks, env } = createHttpHooks({ allowedHosts: [] });
+
+    const vm = await VM.create({
+      startTimeoutMs: backendStartTimeoutMs,
+      sandbox: backendSandboxOptions(backend),
+      httpHooks,
+      env,
+    });
+
+    t.after(async () => {
+      await vm.close();
+    });
+
+    const result = await vm.exec([
+      "/bin/sh",
+      "-c",
+      `curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1`,
+    ]);
+    assert.match(result.stdout, /canary 403/, result.stdout);
+    assert.equal(canary.connections(), 0, "guest bypassed the network policy");
   });
 
   test(`backend parity (${backend}): enableSsh smoke`, {
