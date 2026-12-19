@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-assets"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-cli"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "gondolin-assets",
  "gondolin-egress",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-egress"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-hooks-djs"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "djs-embed",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-http"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "rcgen",
@@ -413,11 +413,11 @@ dependencies = [
 
 [[package]]
 name = "gondolin-log"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "gondolin-netstack"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "gondolin-log",
@@ -428,14 +428,14 @@ dependencies = [
 
 [[package]]
 name = "gondolin-proto"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "gondolin-wire",
 ]
 
 [[package]]
 name = "gondolin-qcow2"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "gondolin-wire",
  "tempfile",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-sshproxy"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "gondolin-log",
  "gondolin-netstack",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-vfs"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "gondolin-log",
  "gondolin-proto",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-virtiofs"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "gondolin-wire"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "tokio",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "gondolind"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "flate2",

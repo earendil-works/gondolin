@@ -1,6 +1,6 @@
 {
   "name": "@earendil-works/gondolin",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Alpine Linux sandbox for running untrusted code with controlled filesystem and network access",
   "type": "module",
   "main": "./dist/src/index.js",
@@ -53,12 +53,12 @@
     "cbor2": "^2.3.0"
   },
   "optionalDependencies": {
-    "@earendil-works/gondolin-krun-runner-darwin-arm64": "0.14.0",
-    "@earendil-works/gondolin-krun-runner-linux-x64": "0.14.0",
-    "@earendil-works/gondolin-native-darwin-arm64": "0.14.0",
-    "@earendil-works/gondolin-native-darwin-x64": "0.14.0",
-    "@earendil-works/gondolin-native-linux-arm64": "0.14.0",
-    "@earendil-works/gondolin-native-linux-x64": "0.14.0"
+    "@earendil-works/gondolin-krun-runner-darwin-arm64": "0.15.0",
+    "@earendil-works/gondolin-krun-runner-linux-x64": "0.15.0",
+    "@earendil-works/gondolin-native-darwin-arm64": "0.15.0",
+    "@earendil-works/gondolin-native-darwin-x64": "0.15.0",
+    "@earendil-works/gondolin-native-linux-arm64": "0.15.0",
+    "@earendil-works/gondolin-native-linux-x64": "0.15.0"
   },
   "devDependencies": {
     "@types/node": "22.19.21",

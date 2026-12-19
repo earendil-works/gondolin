@@ -4,6 +4,8 @@ All notable changes to Gondolin are documented here.
 
 ## Unreleased
 
+## 0.15.0
+
 - Fix creating a symlink bypassing VFS hooks: `symlink` now runs the `before` hook and emits the `after` event like the other mutating operations, so a hook can deny it (the guest could previously create symlinks under names a path policy guards, such as `.git/commondir`, and a host tool following them). The hook context carries the link `target`. (#220)
 - A request that still carries a deleted secret's placeholder (after `secretManager.deleteSecret()`) is now refused with `403 Forbidden` and `secret NAME deleted for host: HOST`; previously the placeholder was replaced with an empty string and the request was sent. (#215)
 - The `gondolin` bin is now `bin/gondolin.js`, a small entry point that runs the compiled CLI from `dist/` in the published package and the TypeScript source directly in a source checkout, so `npx @earendil-works/gondolin` in the repo works without a build and never runs a stale `dist/`. The repo also works with npm (`npm install`, `npm run build`, `npx`) next to pnpm, which stays the lockfile of record.

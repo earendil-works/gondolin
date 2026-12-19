@@ -223,13 +223,6 @@ importers:
       undici:
         specifier: ^6.29.0
         version: 6.29.0
-    optionalDependencies:
-      '@earendil-works/gondolin-krun-runner-darwin-arm64':
-        specifier: 0.14.0
-        version: 0.14.0
-      '@earendil-works/gondolin-krun-runner-linux-x64':
-        specifier: 0.14.0
-        version: 0.14.0
 
   packages/gondolin-krun-runner-darwin-arm64: {}
 
@@ -305,18 +298,6 @@ packages:
   '@cto.af/wtf8@0.0.5':
     resolution: {integrity: sha512-LfUFi+Vv4eDzj+XAtR89e3wwjXA/NZjUSwU5NhwbBrLecxPaBYFy3exCuc1j+D4UZeOVdqlsl8G7LmOt18V0tg==}
     engines: {node: '>=20'}
-
-  '@earendil-works/gondolin-krun-runner-darwin-arm64@0.14.0':
-    resolution: {integrity: sha512-fvuhz1CZPaEbmXC0luZoXd1obAb0bjaaGJz33Jo63bhMlosYunAahItakh7cU0dnTlNFzufOSnpGOPqtuYjnpQ==}
-    cpu: [arm64]
-    os: [darwin]
-    hasBin: true
-
-  '@earendil-works/gondolin-krun-runner-linux-x64@0.14.0':
-    resolution: {integrity: sha512-91iw4smoOH/yOoAuQS6N2UZOxqSFwRhtk8rTyrokXBoWiWcveAzg4kHvnLcm40ZlNrWwzIDFrere4bkZeGDQcA==}
-    cpu: [x64]
-    os: [linux]
-    hasBin: true
 
   '@types/node@18.19.130':
     resolution: {integrity: sha512-GRaXQx6jGfL8sKfaIDD6OupbIHBr9jv7Jnaml9tB7l4v068PAOXqfcujMMo5PhbIs6ggR1XODELqahT2R8v0fg==}
@@ -531,12 +512,6 @@ snapshots:
     optional: true
 
   '@cto.af/wtf8@0.0.5': {}
-
-  '@earendil-works/gondolin-krun-runner-darwin-arm64@0.14.0':
-    optional: true
-
-  '@earendil-works/gondolin-krun-runner-linux-x64@0.14.0':
-    optional: true
 
   '@types/node@18.19.130':
     dependencies:
