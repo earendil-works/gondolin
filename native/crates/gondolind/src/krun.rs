@@ -45,6 +45,19 @@ pub const CAP_VIRTIOFS_SOCKET: &str = "virtiofs-socket";
 /// device is added
 pub const CAP_NO_TSI: &str = "no-tsi";
 
+/// Runner argument for the config file of a VM without a network device:
+/// runners before `no-tsi` refuse it in their argument parsing, so even a
+/// runner swapped for an older one after the capability check cannot boot
+/// such a VM with TSI
+pub const CONFIG_NO_TSI_ARG: &str = "--config-no-tsi";
+
+/// Runner arguments for `config`: `--config-no-tsi` without a network
+/// device, `--config` (understood by every runner) with one.
+pub fn runner_args(config: &Path, has_net_device: bool) -> Vec<String> {
+    let flag = if has_net_device { "--config" } else { CONFIG_NO_TSI_ARG };
+    vec![flag.to_string(), config.display().to_string()]
+}
+
 /// Refuses a runner that would give a VM without a network device the
 /// host's network: runners before `no-tsi` leave libkrun's implicit vsock
 /// with TSI on in that case. With a network device libkrun adds no TSI.
@@ -82,17 +95,52 @@ pub fn runner_capabilities(runner: &str) -> Vec<String> {
     if let Some(caps) = cache.lock().unwrap().get(&key) {
         return caps.clone();
     }
-    let caps = std::process::Command::new(&resolved)
-        .arg("--capabilities")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_capabilities(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+    let caps = probe_capabilities(&resolved, CAPABILITIES_TIMEOUT).unwrap_or_else(|e| {
+        gondolin_log::warn!("{}: {e}; assuming no capabilities", resolved.display());
+        Vec::new()
+    });
     cache.lock().unwrap().insert(key, caps.clone());
     caps
+}
+
+/// Time a runner gets to answer `--capabilities`
+const CAPABILITIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `runner --capabilities`, killing it after `timeout` (a stuck runner
+/// must not block the session).
+fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Vec<String>, String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(runner)
+        .arg("--capabilities")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run --capabilities: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("--capabilities took longer than {}s", timeout.as_secs()));
+            }
+            Err(e) => return Err(format!("--capabilities failed: {e}")),
+        }
+    };
+    if !status.success() {
+        // runners before `--capabilities` exit with their usage
+        return Ok(Vec::new());
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.by_ref().take(64 * 1024).read_to_string(&mut out);
+    }
+    Ok(parse_capabilities(&out))
 }
 
 fn parse_capabilities(text: &str) -> Vec<String> {
@@ -234,6 +282,40 @@ mod tests {
             vec!["virtiofs-socket", "other"]
         );
         assert!(runner_capabilities("/nonexistent/gondolin-krun-runner").is_empty());
+    }
+
+    #[test]
+    fn capability_probe_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("gondolind-krun-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = dir.join("slow-runner");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
+        let fine = dir.join("runner");
+        std::fs::write(&fine, "#!/bin/sh\necho virtiofs-socket\necho no-tsi\n").unwrap();
+        let old = dir.join("old-runner");
+        std::fs::write(&old, "#!/bin/sh\necho usage >&2\nexit 1\n").unwrap();
+        for f in [&slow, &fine, &old] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = probe_capabilities(&slow, std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            probe_capabilities(&fine, CAPABILITIES_TIMEOUT).unwrap(),
+            vec!["virtiofs-socket", "no-tsi"]
+        );
+        assert!(probe_capabilities(&old, CAPABILITIES_TIMEOUT).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_network_boots_use_the_argument_old_runners_refuse() {
+        let p = Path::new("/s/krun-1.json");
+        assert_eq!(runner_args(p, false), vec!["--config-no-tsi", "/s/krun-1.json"]);
+        assert_eq!(runner_args(p, true), vec!["--config", "/s/krun-1.json"]);
     }
 
     #[test]

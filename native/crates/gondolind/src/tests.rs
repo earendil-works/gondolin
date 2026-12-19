@@ -931,3 +931,74 @@ fn uploaded_checkpoints_are_private() {
     drop(h);
     assert!(!path.exists(), "an upload is removed with the session");
 }
+
+/// A fake krun runner in `dir` answering `--capabilities` with `caps` and
+/// logging every other invocation's arguments to `dir/calls`.
+fn fake_krun_runner(dir: &std::path::Path, name: &str, caps: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let runner = dir.join(name);
+    let calls = dir.join("calls");
+    std::fs::write(
+        &runner,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'gondolin-krun-runner 0.0.0' ;;\n--capabilities) printf '{caps}' ;;\n*) echo \"$*\" >> '{}' ;;\nesac\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runner
+}
+
+fn krun_start_errors(h: &mut Harness) -> Vec<String> {
+    h.msg("start", 1, Value::Map(vec![]));
+    h.controller_frames();
+    h.open(1);
+    h.s.start_vm();
+    h.controller_frames()
+        .iter()
+        .filter(|f| f.t == "client_error")
+        .map(|f| Fields::of(&f.p))
+        .filter(|f| f.text("code") == Some("sandbox_start_failed"))
+        .map(|f| f.text("message").unwrap_or("").to_string())
+        .collect()
+}
+
+/// A krun VM without a network device is never handed to a runner that
+/// would give it libkrun's TSI, and reaches a good runner only through the
+/// argument old runners refuse.
+#[tokio::test]
+async fn krun_without_network_refuses_runners_without_no_tsi() {
+    let dir = std::env::temp_dir().join(format!("gondolind-krun-no-tsi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let krun = |runner: &std::path::Path| VmConfig {
+        vmm: Some("krun".into()),
+        krun_runner_path: Some(runner.display().to_string()),
+        ..test_vm()
+    };
+
+    let old = fake_krun_runner(&dir, "old-runner", "virtiofs-socket\\n");
+    let mut h = Harness::with_vm(Limits::default(), krun(&old));
+    let errors = krun_start_errors(&mut h);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("no-tsi"), "{}", errors[0]);
+    assert!(!dir.join("calls").exists(), "the old runner was started");
+    assert!(h.s.vm.child.is_none());
+
+    let new = fake_krun_runner(&dir, "new-runner", "virtiofs-socket\\nno-tsi\\n");
+    let mut h = Harness::with_vm(Limits::default(), krun(&new));
+    let errors = krun_start_errors(&mut h);
+    assert!(errors.iter().all(|e| !e.contains("no-tsi")), "{errors:?}");
+    let mut calls = String::new();
+    for _ in 0..200 {
+        calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        if !calls.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(calls.starts_with("--config-no-tsi "), "{calls:?}");
+    h.s.close_vm();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
