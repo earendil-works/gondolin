@@ -94,6 +94,33 @@ type NativeSandboxServerInternalOptions = {
   setMitmCaCert?: (certPem: string) => void;
 };
 
+/**
+ * Refuses a configuration that a daemon without the needed `hello` features
+ * would run less safely than asked: it would ignore a tier-2 policy (fail
+ * open), or boot a krun VM without a network device with libkrun's TSI
+ * (unmediated host sockets).
+ */
+export function assertDaemonSupports(
+  configure: { vm?: { vmm?: unknown }; net?: unknown },
+  features: readonly string[],
+): void {
+  const net = configure.net as { djs_hooks?: unknown } | undefined;
+  if (net?.djs_hooks && !features.includes("djs_hooks")) {
+    throw new Error(
+      "createDjsHooks() needs a gondolind with tier-2 hooks (feature djs_hooks)",
+    );
+  }
+  if (
+    configure.vm?.vmm === "krun" &&
+    !net &&
+    !features.includes("krun.no_tsi")
+  ) {
+    throw new Error(
+      "a krun VM without a network (netEnabled: false) needs a gondolind that refuses TSI runners (feature krun.no_tsi): upgrade gondolind on the machine that runs the VM",
+    );
+  }
+}
+
 export class NativeSandboxServer extends EventEmitter {
   private readonly options: ResolvedSandboxServerOptions;
   private readonly internalOptions: NativeSandboxServerInternalOptions;
@@ -297,15 +324,7 @@ export class NativeSandboxServer extends EventEmitter {
         }
       }
       const configure = await this.buildConfigure();
-      if (
-        (configure as { net?: { djs_hooks?: unknown } }).net?.djs_hooks &&
-        !hello.features.includes("djs_hooks")
-      ) {
-        // an older daemon would ignore the policy (fail open)
-        throw new Error(
-          "createDjsHooks() needs a gondolind with tier-2 hooks (feature djs_hooks)",
-        );
-      }
+      assertDaemonSupports(configure, hello.features);
       const configured = await transport.request("configure", configure);
       this.resolvedImage =
         configured && typeof configured.image === "object"
