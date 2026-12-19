@@ -313,6 +313,14 @@ typically a qcow2 overlay backed by the image's `rootfs.ext4`. Gondolin does
 not delete it unless asked, so writes persist across runs. These options are
 not supported with remote daemons.
 
+One VM at a time writes a disk: while a VM runs on its own writable disk, a
+second VM on the same file (or a link to it) fails to start with `root disk …
+is in use by another VM`. VMs that attach it read-only share it, but not with
+a writer. The daemon holds an advisory lock file in `~/.cache/gondolin/locks`
+for this (named after the disk's device and inode; the disk itself is not
+touched), so the check covers the SDK and both CLIs on one machine, not
+other machines sharing the file.
+
 The disk and every file in its backing chain must exist and be regular
 files when the VM starts. The exception is a block device attached raw
 (`rootDiskFormat: "raw"`): Gondolin never resizes it (`rootfs.size` fails

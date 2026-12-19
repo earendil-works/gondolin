@@ -448,20 +448,48 @@ line:
 
 `gondolin exec --sock`, `gondolin attach`, `gondolin list` and programs
 speaking the session socket protocol ([Sessions](./exec.md#sessions-and-attaching-from-outside))
-reach it; each command is killed with what it started when its client goes
-away. `serve` stops on `SIGTERM` or `SIGINT`: the guest flushes its
-filesystems (`sync`), then the VM is closed, so what the guest wrote reaches a
-persistent root disk. `SIGHUP` (a terminal or parent going away) is ignored. If
-the VM stops by itself, `serve` exits with status 1.
+reach it; each command is hung up when its client goes away. A `serve` that
+cannot listen on its session socket does not report ready: it stops with
+status 1.
+
+Stopping and exit status:
+
+- `SIGTERM` or `SIGINT` (also `Ctrl-C` in a terminal, or a signal to the
+  whole process group: the VMM and the daemon run in process groups of their
+  own, so only `serve` gets it): the guest flushes its filesystems (`sync`),
+  then the VM is closed, so what the guest wrote reaches a persistent root
+  disk. Exit status 0, or 1 when the flush failed or timed out (10 s).
+- `SIGHUP` (a terminal or parent going away) is ignored.
+- The VM stopping by itself: status 1.
+- `gondolin snapshot` of the session: `serve` waits for the checkpoint and
+  exits 0 once it is written (1 if it failed). A persistent qcow2 `rootDisk`
+  moves into the checkpoint, as with any VM on its own disk
+  ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); if
+  the export fails midway the disk is left next to the checkpoint path and
+  the error says where.
+- The ready line is the handoff: if it cannot be written (whoever started
+  `serve` went away), `serve` stops with status 1 and removes its state file.
+
+Options:
 
 - `--detach` starts `serve` in a new session (its own process group, no
   controlling terminal, reparented to init) and returns once the VM runs,
-  printing the same line; `--log FILE` keeps the detached serve's messages
-  (they are discarded otherwise)
-- `--state-file FILE` holds the ready line while the VM runs and is removed
-  when `serve` stops
+  printing the same line. The configuration is checked before; when the
+  detached `serve` fails to start, its messages are printed and the status is
+  non-zero. `--log FILE` keeps its messages after it started (they are
+  discarded otherwise).
+- `--state-file FILE` holds the ready line while the VM runs (written
+  atomically) and is removed when `serve` stops, unless another process
+  replaced it meanwhile
 - `--print-configure` prints the session configuration instead (as `exec`
-  does); both CLIs produce the same one
+  does); both CLIs produce the same one, and refuse the same configurations
+  with the same messages
+
+A writable `rootDisk` is used by one VM at a time: a second `serve` (or any
+VM) on the same disk fails with `root disk … is in use by another VM`; VMs
+attaching it read-only can share it, but not with a writer. The lock is a
+file in `~/.cache/gondolin/locks` held while the VM runs, named after the
+disk's device and inode.
 
 Configuration (every key is optional; unknown keys are refused):
 
@@ -491,23 +519,26 @@ Configuration (every key is optional; unknown keys are refused):
 
 | Key | Meaning |
 |---|---|
-| `image`, `vmm` | as `--image` and `--vmm` |
-| `cpus`, `memory` | vCPUs (1–255, default 2) and memory (`512M`, `2G`; default `1G`) |
-| `rootfs.mode` | `cow` (default), `readonly` or `memory` ([Root Disk Modes](./snapshots.md#root-disk-modes)) |
-| `rootfs.size` | as `--rootfs-size` |
-| `rootDisk` | a persistent root disk attached as is (`sandbox.rootDiskPath`; [Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); `format` defaults to the file extension |
+| `image` | as `--image` |
+| `vmm` | `qemu`, `krun` or `firecracker` (default: krun when usable, else qemu) |
+| `cpus`, `memory` | vCPUs (1–255, default 2) and memory (a size such as `512M` or `2G`; default `1G`) |
+| `rootfs.mode` | `cow`, `readonly` or `memory` ([Root Disk Modes](./snapshots.md#root-disk-modes)); default: the image's mode (`cow` unless the image says otherwise) |
+| `rootfs.size` | as `--rootfs-size`; never grows the image's own rootfs (refused) |
+| `rootDisk` | a persistent root disk attached as is (`sandbox.rootDiskPath`; [Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); `format` is `raw` or `qcow2` and defaults to the file extension (`.qcow2`: qcow2, anything else raw) |
 | `mounts`, `memoryMounts` | as `--mount-hostfs` and `--mount-memfs` |
-| `network.enabled` | `false`: no network device at all (`sandbox.netEnabled: false`) |
+| `network.enabled` | `false`: no network device at all (`sandbox.netEnabled: false`). On krun this needs a runner and daemon from this version, which turn libkrun's TSI off; older ones are refused. The other `network` keys are refused with it |
 | `network.allowedHosts` | only these hosts get HTTP(S); an empty list allows none; absent: every host |
 | `network.secrets` | per secret: `hosts` and exactly one of `value`, `fromEnv` (a variable of `serve`'s environment) and `fromFile` |
-| `network.secretMarkerEnv`, `dns`, `dnsTrustedServers`, `disableWebSockets` | as `--secret-marker-env`, `--dns`, `--dns-trusted-server` and `--disable-websockets` |
+| `network.secretMarkerEnv`, `dns`, `dnsTrustedServers`, `disableWebSockets` | as `--secret-marker-env`, `--dns` (`synthetic`, `trusted` or `open`), `--dns-trusted-server` (IPv4 addresses) and `--disable-websockets` |
 | `env` | default environment of every command, also those run through the session socket (`["KEY=VALUE"]` or an object) |
 | `label` | the label `gondolin list` shows (default: the command line) |
 
 A supervisor starts a box with `gondolin serve --detach --state-file
 box/state.json < box/config.json`, finds it again through the state file or
 `gondolin list` after its own restart, runs commands with `gondolin exec
---sock SESSION --stdin -- …` and stops it with `kill -TERM PID`.
+--sock SESSION --stdin -- …` and stops it with `kill -TERM PID` (or a signal
+to its process group). The Node CLI's `serve` also works with a remote
+daemon (`--remote`).
 
 ### `gondolin list`
 

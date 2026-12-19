@@ -151,6 +151,7 @@ daemon. By default it starts the local `gondolind` binary; see
 | `vm.setIngressRoutes(routes)` | Replace the ingress routes |
 | `vm.checkpoint(path)` | Stop the VM and write a disk checkpoint to the absolute `path`; returns a `VmCheckpoint` ([Persistence and Snapshots](./snapshots.md)) |
 | `vm.getHostPid()` | Host PID of the QEMU / krun runner process, or `null` ([Running Commands](./exec.md#host-process-id)) |
+| `vm.onStop(listener)` | Call `listener({ reason, checkpoint })` whenever the VM stops or its daemon connection ends (also for remote daemons); `checkpoint` is the checkpoint the stop is part of (settles when it is written or failed), else `null`. Returns a function that removes the listener |
 | `vm.setDebugLog(callback)` | Replace the debug log sink (`null` disables); only has an effect when debugging was enabled at creation ([Debugging](./debug.md)) |
 
 Option types: `ShellOptions` (`command`, `env`, `cwd`, `signal`, `attach`),
