@@ -192,7 +192,7 @@ importers:
   .:
     dependencies:
       '@earendil-works/gondolin':
-        specifier: workspace:*
+        specifier: file:host
         version: link:host
     devDependencies:
       '@biomejs/biome':

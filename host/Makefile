@@ -1,16 +1,16 @@
 .PHONY: build typecheck lint test format clean fuzz
 
-PNPM ?= pnpm
+NPM ?= npm
 NODE ?= node
 RUN_PARALLEL ?= ../scripts/run-parallel
 BIOME ?= ../node_modules/.bin/biome
-TSC ?= ./node_modules/.bin/tsc
+TSC ?= ../node_modules/.bin/tsc
 
 # Host fuzzer target name (see host/fuzz/targets)
 TARGET ?= tar
 
 build:
-	@$(PNPM) run build
+	@$(NPM) run build
 
 typecheck:
 	@$(TSC) -p tsconfig.json --noEmit
@@ -26,7 +26,7 @@ test:
 		"host:test" "$(NODE) --test test/*.test.ts"
 
 fuzz:
-	@$(PNPM) run fuzz -- $(TARGET)
+	@$(NPM) run fuzz -- $(TARGET)
 
 clean:
 	@rm -rf dist

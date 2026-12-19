@@ -14,6 +14,8 @@ guest/fuzz/out-native/
 guest/fuzz/cache/
 node_modules/
 .pnpm-store/
+# pnpm-lock.yaml is the lockfile of record; npm installs are for local use
+package-lock.json
 host/node_modules/
 host/dist/
 host/var/

@@ -6,7 +6,7 @@
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
-    "gondolin": "./dist/bin/gondolin.js"
+    "gondolin": "./bin/gondolin.js"
   },
   "exports": {
     ".": {
@@ -16,6 +16,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "bin/gondolin.js",
     "dist/"
   ],
   "scripts": {

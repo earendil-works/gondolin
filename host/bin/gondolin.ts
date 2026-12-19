@@ -3733,9 +3733,14 @@ export const __test = {
   parseHostSecret,
 };
 
-if (isMainModule(import.meta.url)) {
+/** Runs the CLI against `process.argv`; used by the `bin/gondolin.js` shim */
+export function run(): void {
   main().catch((err) => {
     renderCliError(err);
     process.exit(1);
   });
+}
+
+if (isMainModule(import.meta.url)) {
+  run();
 }
