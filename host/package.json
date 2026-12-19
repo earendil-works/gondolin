@@ -26,7 +26,7 @@
     "test": "node --test test/*.test.ts",
     "test:native": "./scripts/test-native.sh",
     "test:native:remote": "./scripts/test-native-remote.sh",
-    "test:backend-parity": "node --test test/backend-parity.test.ts",
+    "test:backend-parity": "node --test test/backend-parity.test.ts test/rootfs-journal-vm.test.ts",
     "bash": "node bin/gondolin.ts bash",
     "gondolin": "node bin/gondolin.ts",
     "fuzz": "node fuzz/cli.ts",
