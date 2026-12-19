@@ -261,12 +261,15 @@ pub struct Session {
     vmm_tx: mpsc::Sender<(u64, VmmEvent)>,
     host: HostInfo,
 
-    configured: Option<Configure>,
+    pub(crate) configured: Option<Configure>,
     debug: HashSet<String>,
     pub(crate) limits: Limits,
     base_append: String,
     /// the controller's own root disk, locked while this session runs
     pub(crate) disk_lock: Option<crate::rootdisk::DiskLock>,
+    /// the root disk is a read-only view below a throwaway layer: the guest
+    /// mounts its root `ro` ([`crate::rootdisk::read_only_view`])
+    pub(crate) root_mount_ro: bool,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
     runtime: Option<Runtime>,
@@ -344,6 +347,7 @@ impl Session {
             limits,
             base_append: String::new(),
             disk_lock: None,
+            root_mount_ro: false,
             vfs: None,
             net: NetSetup::None,
             runtime: None,
@@ -837,6 +841,7 @@ impl Session {
                 if let (Some(lock), Some(disk)) = (&self.disk_lock, cfg.vm.root_disk.as_mut()) {
                     disk.path = lock.disk().display().to_string();
                 }
+                self.root_mount_ro = crate::rootdisk::read_only_view(&mut cfg.vm, &dir.0, krun)?;
                 self.ckpt.overlay = crate::rootdisk::prepare(
                     &mut cfg.vm,
                     &dir.0,
@@ -845,6 +850,12 @@ impl Session {
                 )?;
                 self.ckpt.export_blocker =
                     crate::rootdisk::export_blocker(cfg.vm.root_disk.as_ref());
+                if self.root_mount_ro {
+                    // the throwaway layer below a read-only root is no checkpoint
+                    self.ckpt.overlay = None;
+                    self.ckpt.export_blocker =
+                        Some("cannot checkpoint: root disk is read-only".into());
+                }
             }
             check_vmm_binary(&cfg.vm)?;
         }
@@ -1493,9 +1504,15 @@ impl Session {
             let _ = std::fs::remove_file(q);
         }
         // tells the guest's init to mount the virtio-fs tag (older images ignore it)
-        let virtiofs_append = |append: &str| match &rt.virtiofs {
-            Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),
-            None => append.to_string(),
+        let root_ro = self.root_mount_ro;
+        let virtiofs_append = |append: &str| {
+            let append = match &rt.virtiofs {
+                Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),
+                None => append.to_string(),
+            };
+            // a read-only view: the root's device takes the journal replay,
+            // the guest mounts it read-only (the last of `rw`/`ro` wins)
+            if root_ro { format!("{append} ro") } else { append }
         };
         let mut spawn_extra = crate::vmm::SpawnExtra::default();
         let (qemu_path, args) = if let Some(settings) =

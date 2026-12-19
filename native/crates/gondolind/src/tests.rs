@@ -1437,3 +1437,41 @@ fn signal_overflow_unknown_ids_and_duplicates() {
     let e = frames.iter().find(|f| f.t == "client_error").map(|f| Fields::of(&f.p)).unwrap();
     assert_eq!((e.text("code"), e.bool("final")), (Some("duplicate_id"), Some(false)));
 }
+
+/// A read-only own root disk boots as a view: `snapshot` over the disk, the
+/// guest told to mount its root `ro`, and no checkpoint of the layer.
+#[tokio::test]
+async fn read_only_root_disks_are_views_mounted_ro() {
+    let dir = std::env::temp_dir().join(format!("gondolind-roview-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vmm = dir.join("qemu-system-x86_64");
+    std::fs::copy("/usr/bin/true", &vmm).unwrap();
+    let disk = dir.join("box.raw");
+    std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+    let vm = VmConfig {
+        qemu_path: vmm.display().to_string(),
+        root_disk: Some(gondolin_proto::session::RootDisk {
+            path: disk.display().to_string(),
+            format: "raw".into(),
+            read_only: true,
+            snapshot: false,
+            mode: None,
+            size: None,
+        }),
+        ..test_vm()
+    };
+    let mut h = Harness::with_vm(Limits::default(), vm);
+    h.msg("start", 1, Value::Map(vec![]));
+    let frames = h.controller_frames();
+    assert!(
+        frames.iter().any(|f| f.t == "start_result" && Fields::of(&f.p).bool("ok") == Some(true)),
+        "{frames:?}"
+    );
+    assert!(h.s.root_mount_ro);
+    let d = h.s.configured.as_ref().unwrap().vm.root_disk.clone().unwrap();
+    assert!(d.snapshot && !d.read_only, "{d:?}");
+    assert!(h.s.ckpt.overlay.is_none());
+    assert!(h.s.ckpt.export_blocker.as_deref().unwrap().contains("read-only"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
