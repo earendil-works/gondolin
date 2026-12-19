@@ -264,6 +264,8 @@ pub struct Session {
     debug: HashSet<String>,
     pub(crate) limits: Limits,
     base_append: String,
+    /// the controller's own root disk, locked while this session runs
+    disk_lock: Option<crate::rootdisk::DiskLock>,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
     runtime: Option<Runtime>,
@@ -340,6 +342,7 @@ impl Session {
             debug: HashSet::new(),
             limits,
             base_append: String::new(),
+            disk_lock: None,
             vfs: None,
             net: NetSetup::None,
             runtime: None,
@@ -813,6 +816,8 @@ impl Session {
             firecracker = crate::firecracker::is_firecracker(&cfg.vm);
             if firecracker {
                 jailer = crate::jailer::settings(&cfg.vm)?;
+                self.disk_lock = None;
+                self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
                 crate::rootdisk::prepare_raw(&mut cfg.vm, &dir.0)?;
                 self.ckpt.overlay = None;
                 self.ckpt.export_blocker = Some(
@@ -820,6 +825,9 @@ impl Session {
                 );
             } else {
                 let krun = qemu::is_krun(&cfg.vm);
+                // before anything touches the disk (growing it included)
+                self.disk_lock = None;
+                self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
                 self.ckpt.overlay = crate::rootdisk::prepare(
                     &mut cfg.vm,
                     &dir.0,

@@ -246,6 +246,58 @@ fn rebase_checkpoint(checkpoint: &Path, rootfs: &Path, format: Format) -> Result
     Ok(())
 }
 
+/// An advisory lock on the controller's own root disk, held while the
+/// session runs: a writable disk takes it exclusively, a read-only one
+/// shared, so two VMs never write one disk (or one reads while another
+/// writes). The lock is a file in `<cache>/gondolin/locks` named after the
+/// disk's device and inode (aliases of one disk share it); the disk itself
+/// is not touched.
+#[derive(Debug)]
+pub struct DiskLock(#[allow(dead_code)] std::fs::File);
+
+/// Takes the [`DiskLock`] of `vm`'s root disk when it is the controller's
+/// own regular file (images, overlays and block devices are not locked).
+pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
+    lock_own_disk_in(vm, &gondolin_assets::store::gondolin_cache_dir().join("locks"))
+}
+
+fn lock_own_disk_in(vm: &VmConfig, dir: &Path) -> Result<Option<DiskLock>, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let Some(disk) = vm.root_disk.as_ref() else { return Ok(None) };
+    if disk.mode.is_some() || disk.path.is_empty() {
+        return Ok(None);
+    }
+    let path = Path::new(&disk.path);
+    let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let lock_path = dir.join(format!("disk-{}-{}.lock", meta.dev(), meta.ino()));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+    let writer = !disk.read_only && !disk.snapshot;
+    let op = if writer { libc::LOCK_EX } else { libc::LOCK_SH };
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(format!(
+                "root disk {} is in use by another VM{}",
+                path.display(),
+                if writer { "" } else { " that writes it" }
+            ));
+        }
+        return Err(format!("cannot lock root disk {}: {e}", path.display()));
+    }
+    Ok(Some(DiskLock(file)))
+}
+
 /// Applies `root_disk.mode`/`size`: creates the overlay in `dir` when needed
 /// and rewrites the disk to what the VMM should attach. `krun` has no
 /// snapshot mode, so `memory` becomes an overlay there (like the node
@@ -860,6 +912,33 @@ mod tests {
         d.size = Some(have + 512);
         let err = prepare_disk(d, &t.0, None).unwrap_err();
         assert!(err.contains("are not resized"), "{err}");
+    }
+
+    /// One writer per own disk; readers share it but not with a writer.
+    #[test]
+    fn own_disks_are_locked() {
+        let t = TempDir::new("lock");
+        let raw = t.0.join("box.raw");
+        std::fs::write(&raw, vec![0u8; 4096]).unwrap();
+        let alias = t.0.join("alias.raw");
+        std::os::unix::fs::symlink(&raw, &alias).unwrap();
+        let locks = t.0.join("locks");
+        let vm = |path: &Path, read_only: bool, mode: Option<&str>| VmConfig {
+            root_disk: Some(RootDisk { read_only, ..disk(mode, path, "raw") }),
+            ..crate::tests::test_vm()
+        };
+        let writer = lock_own_disk_in(&vm(&raw, false, None), &locks).unwrap().unwrap();
+        let err = lock_own_disk_in(&vm(&alias, false, None), &locks).unwrap_err();
+        assert!(err.contains("in use by another VM"), "{err}");
+        let err = lock_own_disk_in(&vm(&raw, true, None), &locks).unwrap_err();
+        assert!(err.contains("that writes it"), "{err}");
+        // images and overlays (a mode) are not locked
+        assert!(lock_own_disk_in(&vm(&raw, false, Some("cow")), &locks).unwrap().is_none());
+        drop(writer);
+        let r1 = lock_own_disk_in(&vm(&raw, true, None), &locks).unwrap().unwrap();
+        let _r2 = lock_own_disk_in(&vm(&alias, true, None), &locks).unwrap().unwrap();
+        assert!(lock_own_disk_in(&vm(&raw, false, None), &locks).is_err());
+        drop(r1);
     }
 
     #[test]
