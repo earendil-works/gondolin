@@ -4,6 +4,7 @@ The `gondolin` command line interface lets you:
 
 - start an interactive shell inside a micro-VM (`bash`)
 - run one or more commands non-interactively (`exec`)
+- keep a VM running without a terminal for other processes to use (`serve`)
 - list running VM sessions (`list`)
 - attach a new interactive command to an existing VM (`attach`)
 - snapshot a running VM session (`snapshot`)
@@ -428,6 +429,86 @@ version say in their metadata that they acknowledge stdin; for older ones
 (owners before Gondolin 0.15.0 never acknowledge it) `--stdin` fails when no
 acknowledgement arrived 10 s after 1 MiB became pending.
 
+### `gondolin serve`
+
+Keep one VM running without a terminal, configured by a JSON document, for
+other processes to run commands in:
+
+```bash
+gondolin serve [--config FILE|-] [--state-file FILE] [--detach [--log FILE]]
+```
+
+The configuration comes from stdin (or `--config FILE`). Once the VM runs,
+`serve` registers the session like `gondolin bash` does and prints one JSON
+line:
+
+```json
+{"session":"9e3a2e2d-…","socket":"/home/me/.cache/gondolin/sessions/9e3a2e2d-….sock","pid":4242,"vmmPid":4250}
+```
+
+`gondolin exec --sock`, `gondolin attach`, `gondolin list` and programs
+speaking the session socket protocol ([Sessions](./exec.md#sessions-and-attaching-from-outside))
+reach it; each command is killed with what it started when its client goes
+away. `serve` stops on `SIGTERM` or `SIGINT`: the guest flushes its
+filesystems (`sync`), then the VM is closed, so what the guest wrote reaches a
+persistent root disk. `SIGHUP` (a terminal or parent going away) is ignored. If
+the VM stops by itself, `serve` exits with status 1.
+
+- `--detach` starts `serve` in a new session (its own process group, no
+  controlling terminal, reparented to init) and returns once the VM runs,
+  printing the same line; `--log FILE` keeps the detached serve's messages
+  (they are discarded otherwise)
+- `--state-file FILE` holds the ready line while the VM runs and is removed
+  when `serve` stops
+- `--print-configure` prints the session configuration instead (as `exec`
+  does); both CLIs produce the same one
+
+Configuration (every key is optional; unknown keys are refused):
+
+```json
+{
+  "image": "alpine-base:latest",
+  "vmm": "krun",
+  "cpus": 2,
+  "memory": "2G",
+  "rootfs": { "mode": "cow", "size": "4G" },
+  "rootDisk": { "path": "/boxes/a/disk.qcow2", "format": "qcow2", "readOnly": false },
+  "mounts": [
+    { "host": "/src/project", "guest": "/workspace" },
+    { "host": "/opt/tool", "guest": "/opt/tool", "readOnly": true }
+  ],
+  "memoryMounts": ["/scratch"],
+  "network": {
+    "allowedHosts": ["api.github.com"],
+    "secrets": {
+      "GITHUB_TOKEN": { "hosts": ["api.github.com"], "fromEnv": "GITHUB_TOKEN" }
+    }
+  },
+  "env": { "CI": "1" },
+  "label": "box=a"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `image`, `vmm` | as `--image` and `--vmm` |
+| `cpus`, `memory` | vCPUs (1–255, default 2) and memory (`512M`, `2G`; default `1G`) |
+| `rootfs.mode` | `cow` (default), `readonly` or `memory` ([Root Disk Modes](./snapshots.md#root-disk-modes)) |
+| `rootfs.size` | as `--rootfs-size` |
+| `rootDisk` | a persistent root disk attached as is (`sandbox.rootDiskPath`; [Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); `format` defaults to the file extension |
+| `mounts`, `memoryMounts` | as `--mount-hostfs` and `--mount-memfs` |
+| `network.enabled` | `false`: no network device at all (`sandbox.netEnabled: false`) |
+| `network.allowedHosts` | only these hosts get HTTP(S); an empty list allows none; absent: every host |
+| `network.secrets` | per secret: `hosts` and exactly one of `value`, `fromEnv` (a variable of `serve`'s environment) and `fromFile` |
+| `network.secretMarkerEnv`, `dns`, `dnsTrustedServers`, `disableWebSockets` | as `--secret-marker-env`, `--dns`, `--dns-trusted-server` and `--disable-websockets` |
+| `env` | default environment of every command, also those run through the session socket (`["KEY=VALUE"]` or an object) |
+| `label` | the label `gondolin list` shows (default: the command line) |
+
+A supervisor starts a box with `gondolin serve --detach --state-file
+box/state.json < box/config.json`, finds it again through the state file or
+`gondolin list` after its own restart, runs commands with `gondolin exec
+--sock SESSION --stdin -- …` and stops it with `kill -TERM PID`.
+
 ### `gondolin list`
 
 List registered VM sessions:
@@ -650,7 +731,7 @@ it in `--native-command` for a [remote machine](./remote.md). See
 ## Static CLI (no Node.js)
 
 `gondolin` is also available as a single static executable that needs no
-Node.js: the commands `bash`, `exec`, `list`, `attach`, `snapshot` and `image`
+Node.js: the commands `bash`, `exec`, `serve`, `list`, `attach`, `snapshot` and `image`
 with the same options and output as the Node CLI. It runs the VM in-process
 (on top of the daemon's session library: no daemon process, no pipe), so QEMU (or the krun runner) is the only runtime dependency. See
 [Installation](./install.md#static-cli) for how to get it.
@@ -669,7 +750,7 @@ What is shared with the Node CLI:
   across both CLIs;
 - the image store, the builtin image registry and the MITM CA cache;
 - the session configuration: both CLIs print the configuration they would
-  send with `--print-configure` (`bash` and `exec` VM mode), and a parity test
+  send with `--print-configure` (`bash`, `exec` VM mode and `serve`), and a parity test
   compares them for a matrix of options.
 
 Differences:

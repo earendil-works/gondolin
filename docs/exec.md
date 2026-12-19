@@ -479,6 +479,13 @@ carry `final` (an SDK on an older `gondolind` leaves it out; clients then
 read every error about a running command but the stdin advisories as its
 end, as before).
 
+Commands run through the socket get the session's default environment
+(`VMOptions.env`, secret placeholders included) in front of their own, as
+`vm.exec()` does.
+
+To keep a VM running for other processes without writing a supervisor, use
+[`gondolin serve`](./cli.md#gondolin-serve).
+
 The registry helpers are exported for programmatic use: `listSessions()`,
 `findSession(idOrPrefix)`, `gcSessions()` and `connectToSession()`; see
 [SDK Reference](./sdk.md#sessions). See
