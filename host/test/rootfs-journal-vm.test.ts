@@ -1,11 +1,14 @@
 /**
- * Journaled root filesystem in the guest: the root is mounted with its
- * journal, a persistent root disk whose VM was killed mid-write comes back
- * through journal replay, and the same disk still boots attached read-only
- * (where the journal cannot be replayed).
+ * Journaled root filesystem in the guest, on QEMU and krun: the root is
+ * mounted with its journal, a persistent root disk whose VM was killed comes
+ * back through journal replay, a read-only boot of a used disk shows what
+ * the guest last flushed (replayed into a throwaway layer, the disk itself
+ * untouched), and a writable disk whose journal is corrupt fails to boot
+ * instead of coming up read-only.
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,40 +16,54 @@ import test from "node:test";
 
 import { ensureGuestAssets } from "../src/assets.ts";
 import { VM } from "../src/vm/core.ts";
-import { scheduleForceExit, shouldSkipVmTests } from "./helpers/vm-fixture.ts";
+import {
+  getKrunRuntimeSkipReason,
+  resolveKrunRunnerPath,
+  scheduleForceExit,
+  shouldSkipVmTests,
+} from "./helpers/vm-fixture.ts";
 
-const skip = shouldSkipVmTests()
-  ? "hardware virtualization unavailable"
-  : false;
 const timeout = Number(process.env.WS_TIMEOUT ?? 120000);
+const requireKrun = process.env.GONDOLIN_REQUIRE_KRUN === "1";
 
 test.after(() => scheduleForceExit());
 
 const OLD_IMAGE_HINT =
   "no journal on the root filesystem (a guest image built before journaled roots?)";
 
-test("journaled root: the root filesystem is mounted with its journal", {
-  skip,
-  timeout,
-}, async () => {
-  const vm = await VM.create();
-  try {
-    const r = await vm.exec(["/bin/sh", "-c", "ls /proc/fs/jbd2/"]);
-    assert.match(
-      String(r.stdout),
-      /^vda-\d+$/m,
-      `${OLD_IMAGE_HINT}: ${r.stdout}${r.stderr}`,
-    );
-  } finally {
-    await vm.close();
-  }
-});
+type Backend = "qemu" | "krun";
+const backends: Backend[] = ["qemu", "krun"];
 
-/** Boots `disk`, runs `script` and kills the VMM without a shutdown. */
-async function runAndKill(disk: string, script: string): Promise<void> {
-  const vm = await VM.create({
-    sandbox: { rootDiskPath: disk, rootDiskFormat: "raw" },
-  });
+async function skipReason(backend: Backend): Promise<string | false> {
+  if (shouldSkipVmTests()) return "hardware virtualization unavailable";
+  if (backend === "krun") {
+    const reason = await getKrunRuntimeSkipReason();
+    if (reason && requireKrun) throw new Error(reason);
+    return reason;
+  }
+  return false;
+}
+
+function sandbox(backend: Backend, disk: string, readOnly = false) {
+  return {
+    vmm: backend,
+    ...(backend === "krun"
+      ? { krunRunnerPath: resolveKrunRunnerPath() ?? undefined }
+      : {}),
+    rootDiskPath: disk,
+    rootDiskFormat: "raw" as const,
+    rootDiskReadOnly: readOnly,
+  };
+}
+
+async function sh(vm: VM, script: string): Promise<string> {
+  const r = await vm.exec(["/bin/sh", "-c", script]);
+  return String(r.stdout) + String(r.stderr);
+}
+
+/** Runs `script` on a read-write boot of `disk`, then kills the VMM */
+async function runAndKill(backend: Backend, disk: string, script: string) {
+  const vm = await VM.create({ sandbox: sandbox(backend, disk) });
   try {
     const r = await vm.exec(["/bin/sh", "-c", script]);
     assert.equal(r.exitCode, 0, String(r.stderr));
@@ -66,60 +83,183 @@ async function runAndKill(disk: string, script: string): Promise<void> {
   }
 }
 
-test("journaled root: a killed VM's persistent disk is recovered at the next boot", {
-  skip,
-  timeout,
-}, async (t) => {
+/** `s_feature_incompat` RECOVER of the raw ext4 `disk` (needs replay) */
+function needsRecovery(disk: string): boolean {
+  const fd = fs.openSync(disk, "r");
+  try {
+    const buf = Buffer.alloc(4);
+    fs.readSync(fd, buf, 0, 4, 1024 + 0x60);
+    return (buf.readUInt32LE(0) & 0x4) !== 0;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** fsync without sync(2): the data and its metadata reach only the journal */
+const FSYNC_ONLY = (file: string, text: string) =>
+  `python3 -c 'import os
+fd = os.open("${file}", os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+os.write(fd, b"${text}\\n"); os.fsync(fd); os.close(fd)
+d = os.open("/", os.O_RDONLY); os.fsync(d); os.close(d)'`;
+
+async function freshDisk(t: test.TestContext): Promise<string> {
   const assets = await ensureGuestAssets();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-journal-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const disk = path.join(dir, "root.ext4");
   fs.copyFileSync(assets.rootfsPath, disk);
+  return disk;
+}
 
-  // a synced file, then metadata churn that is still in flight at the kill
-  await runAndKill(
-    disk,
-    [
-      "ls /proc/fs/jbd2/ | grep -q '^vda-' || { echo no-journal >&2; exit 1; }",
-      "echo kept > /synced && sync",
-      "mkdir -p /churn && i=0; while [ $i -lt 200 ]; do echo $i > /churn/f$i; i=$((i+1)); done",
-    ].join("; "),
-  );
-
-  const vm = await VM.create({
-    sandbox: { rootDiskPath: disk, rootDiskFormat: "raw" },
+for (const backend of backends) {
+  test(`journaled root (${backend}): mounted with its journal`, {
+    timeout,
+  }, async (t) => {
+    const skip = await skipReason(backend);
+    if (skip) return t.skip(skip);
+    const disk = await freshDisk(t);
+    const vm = await VM.create({ sandbox: sandbox(backend, disk) });
+    try {
+      const out = await sh(vm, "ls /proc/fs/jbd2/");
+      assert.match(out, /^vda-\d+$/m, `${OLD_IMAGE_HINT}: ${out}`);
+    } finally {
+      await vm.close();
+    }
   });
-  try {
-    const r = await vm.exec([
-      "/bin/sh",
-      "-c",
-      "cat /synced; touch /after && echo writable; dmesg | grep -c 'recovery complete'",
-    ]);
-    const [kept, writable, recovered] = String(r.stdout).trim().split("\n");
-    assert.equal(kept, "kept", String(r.stdout) + String(r.stderr));
-    assert.equal(writable, "writable", String(r.stdout) + String(r.stderr));
-    assert.ok(Number(recovered) >= 1, `journal not replayed: ${r.stdout}`);
-  } finally {
-    await vm.close();
+
+  test(`journaled root (${backend}): a killed VM's disk is replayed at the next boot`, {
+    timeout,
+  }, async (t) => {
+    const skip = await skipReason(backend);
+    if (skip) return t.skip(skip);
+    const disk = await freshDisk(t);
+    await runAndKill(
+      backend,
+      disk,
+      [
+        "ls /proc/fs/jbd2/ | grep -q '^vda-' || { echo no-journal >&2; exit 1; }",
+        "echo kept > /synced && sync",
+        FSYNC_ONLY("/fsynced", "fsynced"),
+      ].join("; "),
+    );
+    assert.equal(needsRecovery(disk), true);
+    const vm = await VM.create({ sandbox: sandbox(backend, disk) });
+    try {
+      const out = await sh(
+        vm,
+        "cat /synced /fsynced; touch /after && echo writable; dmesg | grep -c 'recovery complete'",
+      );
+      const [kept, fsynced, writable, recovered] = out.trim().split("\n");
+      assert.equal(kept, "kept", out);
+      assert.equal(fsynced, "fsynced", out);
+      assert.equal(writable, "writable", out);
+      assert.ok(Number(recovered) >= 1, `journal not replayed: ${out}`);
+    } finally {
+      await vm.close();
+    }
+  });
+
+  test(`journaled root (${backend}): a read-only boot of a used disk sees its last flushed state`, {
+    timeout,
+  }, async (t) => {
+    const skip = await skipReason(backend);
+    if (skip) return t.skip(skip);
+    const disk = await freshDisk(t);
+    // a plain session: written, renamed, chmodded and rewritten in place
+    // with fsync only, then vm.close() (which never unmounts)
+    let vm = await VM.create({ sandbox: sandbox(backend, disk) });
+    try {
+      await sh(
+        vm,
+        [
+          "echo public > /marker-public && sync",
+          `python3 -c 'import os
+os.rename("/marker-public", "/marker-private")
+os.chmod("/marker-private", 0o600)
+d = os.open("/", os.O_RDONLY); os.fsync(d); os.close(d)
+with open("/marker-private", "r+") as f:
+    f.write("secret\\n"); f.flush(); os.fsync(f.fileno())'`,
+          FSYNC_ONLY("/fsynced2", "fsynced2"),
+        ].join("; "),
+      );
+    } finally {
+      await vm.close();
+    }
+    assert.equal(needsRecovery(disk), true, "vm.close() left the disk clean");
+    const before = fs.readFileSync(disk);
+
+    vm = await VM.create({ sandbox: sandbox(backend, disk, true) });
+    try {
+      const out = await sh(
+        vm,
+        "ls /marker-public 2>&1 | head -1; stat -c '%a %n' /marker-private; cat /marker-private /fsynced2; touch /x 2>/dev/null && echo writable || echo read-only; grep ' / ' /proc/mounts",
+      );
+      const lines = out.trim().split("\n");
+      assert.match(lines[0]!, /No such file/, out);
+      assert.equal(lines[1], "600 /marker-private", out);
+      assert.equal(lines[2], "secret", out);
+      assert.equal(lines[3], "fsynced2", out);
+      assert.equal(lines[4], "read-only", out);
+      assert.match(lines[5]!, / ro[,\s]/, out);
+      assert.doesNotMatch(out, /norecovery/, out);
+    } finally {
+      await vm.close();
+    }
+    assert.ok(
+      fs.readFileSync(disk).equals(before),
+      "the read-only boot wrote to the disk",
+    );
+  });
+}
+
+/** The first block of the journal (inode 8) of `disk`, via debugfs */
+function journalBlock(disk: string): number | null {
+  for (const debugfs of [
+    "debugfs",
+    "/sbin/debugfs",
+    "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
+  ]) {
+    try {
+      const out = execFileSync(debugfs, ["-R", "bmap <8> 0", disk], {
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString()
+        .trim();
+      const block = Number(out);
+      if (block > 0) return block;
+    } catch {
+      // next
+    }
   }
+  return null;
+}
 
-  // dirty again, then attached read-only: mounted without journal replay
-  await runAndKill(disk, "echo again > /synced2 && sync; touch /churn2");
-  const ro = await VM.create({
-    sandbox: {
-      rootDiskPath: disk,
-      rootDiskFormat: "raw",
-      rootDiskReadOnly: true,
-    },
+test("journaled root (qemu): a corrupt journal fails the boot instead of mounting read-only", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  const disk = await freshDisk(t);
+  await runAndKill("qemu", disk, "echo x > /dirty && sync");
+  const block = journalBlock(disk);
+  if (block === null) return t.skip("debugfs (e2fsprogs) unavailable");
+  // the journal superblock's magic
+  const fd = fs.openSync(disk, "r+");
+  fs.writeSync(fd, Buffer.alloc(4), 0, 4, block * 4096);
+  fs.closeSync(fd);
+  const vm = await VM.create({
+    startTimeoutMs: 15000,
+    sandbox: sandbox("qemu", disk),
   });
   try {
-    const r = await ro.exec([
-      "/bin/sh",
-      "-c",
-      "cat /synced; touch /nope 2>/dev/null && echo writable || echo readonly",
-    ]);
-    assert.equal(String(r.stdout).trim(), "kept\nreadonly", String(r.stderr));
+    const result: string = await vm
+      .exec(["/bin/sh", "-c", "grep ' / ' /proc/mounts"])
+      .result.then(
+        (r) => `booted: ${r.stdout}`,
+        (e: Error) => e.message,
+      );
+    assert.doesNotMatch(result, /^booted/, result);
   } finally {
-    await ro.close();
+    await vm.close().catch(() => {});
   }
 });
