@@ -376,6 +376,26 @@ file, collapsed onto the raw file at the bottom of its chain or flattened
 into a standalone image; collapsing fails on compressed clusters. Disks
 created with `qemu-img create` (qcow2 versions 2 and 3) are fine.
 
+### Crashes and Journaling
+
+Root filesystems of images built by Gondolin after 0.15.0 are journaled
+(ext4 with a journal). A VM that stops without unmounting its root, which
+includes `vm.close()` (it stops the VMM), a killed VMM and a host power loss,
+leaves the journal to be replayed: the next boot of the disk does that and
+finds the filesystem consistent. What the guest wrote but never flushed
+(`sync`, `fsync`) can still be lost; what was flushed is kept.
+
+A disk attached read-only (`sandbox.rootDiskReadOnly`, `rootfs.mode:
+"readonly"`) cannot replay its journal. The guest then mounts it without
+replaying (`noload`), so it sees the disk as of the guest's last flush, which
+is complete after a `sync`; booting the disk read-write once replays the
+journal.
+
+Disks made from older images have no journal and still boot as before. To
+give one a journal, run `tune2fs -O has_journal /dev/vda` in the guest (the
+default image includes e2fsprogs) and boot the disk again; or run `tune2fs -O
+has_journal DISK` on the host on a raw disk that no VM is using.
+
 ## Gotchas
 
 - **Disk only.** No RAM or process state is captured; resuming boots fresh
