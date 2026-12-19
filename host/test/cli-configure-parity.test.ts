@@ -109,6 +109,15 @@ loadOrCreateMitmCaSync(mitmDir);
 const mitmCertPem = fs.readFileSync(path.join(mitmDir, "ca.crt"), "utf8");
 test.after(() => fs.rmSync(hostDir, { recursive: true, force: true }));
 
+/** A `gondolin serve` configuration file in `hostDir` */
+function serveConfig(name: string, config: unknown): string {
+  const file = path.join(hostDir, `${name}.json`);
+  fs.writeFileSync(file, JSON.stringify(config));
+  return file;
+}
+const rootDisk = path.join(hostDir, "box.raw");
+fs.writeFileSync(rootDisk, "");
+
 type Case = {
   name: string;
   args: string[];
@@ -247,6 +256,90 @@ const cases: Case[] = [
     check: (out) => {
       assert.equal(out.configure.net.mitm.cert_pem, mitmCertPem);
     },
+  },
+  {
+    name: "serve configuration",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-full", {
+        cpus: 3,
+        memory: "1536M",
+        rootfs: { mode: "memory" },
+        mounts: [
+          { host: hostDir, guest: "/work", readOnly: true },
+          { host: hostDir, guest: "/rw" },
+        ],
+        memoryMounts: ["/scratch"],
+        network: {
+          allowedHosts: ["example.com"],
+          secrets: {
+            TOKEN: { hosts: ["example.com"], value: "x" },
+            OTHER: { hosts: ["api.github.com"], fromEnv: "OTHER" },
+          },
+        },
+        env: { A: "1", TOKEN: "overridden-by-env" },
+        label: "box=a",
+      }),
+    ],
+    env: { OTHER: "from-env" },
+    check: (out) => {
+      assert.equal(out.configure.vm.cpus, 3);
+      assert.equal(out.configure.vm.memory, "1536M");
+      assert.ok(out.env.includes("A=1"));
+    },
+  },
+  {
+    name: "serve without a network",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-nonet", { network: { enabled: false } }),
+    ],
+    check: (out) => {
+      assert.equal(out.configure.net, undefined);
+    },
+  },
+  {
+    name: "serve allowing no host",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-deny", { network: { allowedHosts: [] } }),
+    ],
+    check: (out) => {
+      assert.deepEqual(out.configure.net.policy.rules.allowed_hosts, []);
+    },
+  },
+  {
+    name: "serve with a persistent root disk",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-disk", {
+        rootDisk: { path: rootDisk, format: "raw", readOnly: true },
+      }),
+    ],
+    check: (out) => {
+      const disk = out.configure.vm.root_disk;
+      assert.equal(disk.path, rootDisk);
+      assert.equal(disk.read_only, true);
+      assert.equal(disk.mode, undefined);
+    },
+  },
+  {
+    name: "serve refuses unknown settings",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-typo", { netwrok: {} }),
+    ],
+    error: "invalid serve configuration: config.netwrok is not a known setting",
   },
   {
     name: "missing host dir",
