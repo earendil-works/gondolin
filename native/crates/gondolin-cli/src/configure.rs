@@ -363,6 +363,14 @@ pub fn prepare_with_image(
             if !path.exists() {
                 return Err(format!("root disk does not exist: {}", disk.path));
             }
+            // `configuredRootDisk`: never grow the image's own rootfs (by
+            // file identity: a symlink or a hard link is the same file)
+            if rootfs_size.is_some() && same_file(&path, &image.rootfs) {
+                return Err(
+                    "rootfs.size refuses to resize the base rootfs image; use rootfs.mode='cow' or provide a separate sandbox.rootDiskPath"
+                        .into(),
+                );
+            }
             if rootfs_size.is_some() && disk.read_only {
                 return Err(
                     "rootfs.size requires a writable root disk (rootDisk.readOnly is set)".into()
@@ -593,6 +601,15 @@ pub fn prepare_with_image(
         root_disk,
         checkpoint: resume.map(|r| r.path.clone()),
     })
+}
+
+/// Whether `a` and `b` name the same existing file (device and inode).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
 }
 
 fn binds_of(table: &[(String, Json)]) -> Vec<String> {

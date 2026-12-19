@@ -510,9 +510,19 @@ impl Vm {
             .await
             .map_err(|e| e.message);
         self.engine.shutdown().await;
+        // the controller's own disk is moved, not copied, into the export: a
+        // failed or interrupted export may leave its only copy at `partial`
+        let own_disk = disk.mode.is_none();
+        let keep_or_remove = |err: String| -> String {
+            if own_disk && partial.exists() {
+                format!("{err} (the root disk was left at {})", partial.display())
+            } else {
+                let _ = std::fs::remove_file(&partial);
+                err
+            }
+        };
         if let Err(err) = exported {
-            let _ = std::fs::remove_file(&partial);
-            return Err(err);
+            return Err(keep_or_remove(err));
         }
         let name = target.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let vmm = self.prepared.configure["vm"]["vmm"].as_str().unwrap_or("qemu").to_string();
@@ -544,8 +554,7 @@ impl Vm {
             Ok(())
         };
         if let Err(err) = finish() {
-            let _ = std::fs::remove_file(&partial);
-            return Err(err);
+            return Err(keep_or_remove(err));
         }
         Ok((target.display().to_string(), name))
     }
