@@ -21,6 +21,8 @@ use crate::session::Session;
 const DETACHED_CHILD_FLAG: &str = "--detached-child";
 /// Time the guest gets to flush its disks at a stop, in `ms`
 const STOP_SYNC_TIMEOUT_MS: u64 = 10_000;
+/// Time serve waits for a snapshot request to be answered, in `s`
+const SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Largest configuration document in `bytes`
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -63,7 +65,7 @@ pub fn parse_args(args: &[String]) -> Result<ServeArgs, ParseError> {
         }
         i += 1;
     }
-    if out.log.is_some() && !out.detach {
+    if out.log.is_some() && !out.detach && !out.detached_child {
         return Err(ParseError::Usage("--log requires --detach".into()));
     }
     Ok(out)
@@ -104,6 +106,25 @@ fn map_entries<'a>(
 
 fn text(v: &Json, path: &str) -> Result<String, String> {
     v.as_text().map(str::to_string).ok_or_else(|| invalid(path, "must be a string"))
+}
+
+/// A string from `choices`.
+fn one_of(v: &Json, path: &str, choices: &[&str]) -> Result<String, String> {
+    let s = text(v, path)?;
+    if choices.contains(&s.as_str()) {
+        return Ok(s);
+    }
+    let list = match choices {
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    Err(invalid(path, &format!("must be {list}")))
+}
+
+/// A qemu-style size: digits and an optional `K`, `M`, `G` or `T`.
+fn is_size(s: &str) -> bool {
+    let digits = s.trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G', 't', 'T']);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && s.len() - digits.len() <= 1
 }
 
 fn flag(v: &Json, path: &str) -> Result<bool, String> {
@@ -161,19 +182,37 @@ pub fn parse_config(
     for (key, v) in map_entries(&doc, "config", &top)? {
         match key {
             "image" => c.image = Some(text(v, key)?),
-            "vmm" => c.vmm = Some(text(v, key)?),
+            "vmm" => c.vmm = Some(one_of(v, key, &["qemu", "krun", "firecracker"])?),
             "cpus" => {
                 let n = v.as_integer().filter(|n| (1..=255).contains(n));
                 c.cpus =
                     Some(n.ok_or_else(|| invalid(key, "must be a whole number from 1 to 255"))?
                         as u32);
             }
-            "memory" => c.memory = Some(text(v, key)?),
+            "memory" => {
+                let m = text(v, key)?;
+                if !is_size(&m) {
+                    return Err(invalid(key, "must be a size such as 512M or 2G"));
+                }
+                c.memory = Some(m);
+            }
             "rootfs" => {
                 for (k, v) in map_entries(v, key, &["mode", "size"])? {
                     match k {
-                        "mode" => c.rootfs_mode = Some(text(v, "rootfs.mode")?),
-                        _ => c.rootfs_size = Some(text(v, "rootfs.size")?),
+                        "mode" => {
+                            c.rootfs_mode =
+                                Some(one_of(v, "rootfs.mode", &["cow", "readonly", "memory"])?)
+                        }
+                        _ => {
+                            let size = text(v, "rootfs.size")?;
+                            if !is_size(&size) {
+                                return Err(invalid(
+                                    "rootfs.size",
+                                    "must be a size such as 512M or 2G",
+                                ));
+                            }
+                            c.rootfs_size = Some(size);
+                        }
                     }
                 }
             }
@@ -182,7 +221,9 @@ pub fn parse_config(
                 for (k, v) in map_entries(v, key, &["path", "format", "readOnly"])? {
                     match k {
                         "path" => disk.path = text(v, "rootDisk.path")?,
-                        "format" => disk.format = Some(text(v, "rootDisk.format")?),
+                        "format" => {
+                            disk.format = Some(one_of(v, "rootDisk.format", &["raw", "qcow2"])?)
+                        }
                         _ => disk.read_only = flag(v, "rootDisk.readOnly")?,
                     }
                 }
@@ -236,7 +277,17 @@ fn parse_network(
         "dnsTrustedServers",
         "disableWebSockets",
     ];
-    for (key, v) in map_entries(v, "network", &known)? {
+    let entries = map_entries(v, "network", &known)?;
+    // without a network the policy keys would be ignored: a mistake
+    if entries.iter().any(|(k, v)| *k == "enabled" && v.as_bool() == Some(false))
+        && let Some((key, _)) = entries.iter().find(|(k, _)| *k != "enabled")
+    {
+        return Err(invalid(
+            &format!("network.{key}"),
+            "needs the network (network.enabled is false)",
+        ));
+    }
+    for (key, v) in entries {
         let path = format!("network.{key}");
         match key {
             "enabled" => c.net_disabled = !flag(v, &path)?,
@@ -254,8 +305,13 @@ fn parse_network(
                 }
             }
             "secretMarkerEnv" => c.secret_marker_env = Some(text(v, &path)?),
-            "dns" => c.dns_mode = Some(text(v, &path)?),
-            "dnsTrustedServers" => c.dns_trusted_servers = texts(v, &path)?,
+            "dns" => c.dns_mode = Some(one_of(v, &path, &["synthetic", "trusted", "open"])?),
+            "dnsTrustedServers" => {
+                c.dns_trusted_servers = texts(v, &path)?;
+                if c.dns_trusted_servers.iter().any(|s| s.parse::<std::net::Ipv4Addr>().is_err()) {
+                    return Err(invalid(&path, "must list IPv4 addresses"));
+                }
+            }
             _ => c.disable_websockets = flag(v, &path)?,
         }
     }
@@ -369,21 +425,41 @@ fn ready_line(session: &Session) -> String {
     gondolin_wire::json::to_string(&v)
 }
 
+/// Publishes the ready line at `path` atomically (a temporary file renamed
+/// over it); the temporary file never stays behind.
 fn write_state_file(path: &Path, line: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, format!("{line}\n"))?;
-    std::fs::rename(&tmp, path)
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let res = std::fs::write(&tmp, format!("{line}\n")).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
-/// Points fd `fd` at `/dev/null` (a detached serve after its ready line).
-fn null_fd(fd: i32) {
-    // SAFETY: open/dup2/close on descriptors this process owns.
-    unsafe {
-        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-        if null >= 0 {
-            libc::dup2(null, fd);
-            if null != fd {
-                libc::close(null);
+/// Removes the state file if it still holds this serve's ready line (another
+/// serve may have replaced it).
+fn remove_state_file(path: &Path, line: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|s| s.trim_end() == line) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Points fd `fd` at `file` (`None`: `/dev/null`); a detached serve after
+/// its ready line was delivered.
+fn redirect_fd(fd: i32, file: Option<&str>) {
+    use std::os::fd::IntoRawFd;
+    let target = match file {
+        Some(path) => std::fs::OpenOptions::new().create(true).append(true).open(path),
+        None => std::fs::OpenOptions::new().read(true).write(true).open("/dev/null"),
+    };
+    if let Ok(f) = target {
+        let raw = f.into_raw_fd();
+        // SAFETY: dup2/close on descriptors this process owns.
+        unsafe {
+            libc::dup2(raw, fd);
+            if raw != fd {
+                libc::close(raw);
             }
         }
     }
@@ -391,6 +467,8 @@ fn null_fd(fd: i32) {
 
 async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -> i32 {
     // a terminal or parent going away is no stop; only SIGTERM/SIGINT are
+    // (the VMM runs in its own process group, so group signals reach only
+    // this process)
     let mut hup = crate::signals::subscribe(&[libc::SIGHUP]);
     tokio::spawn(async move {
         loop {
@@ -406,6 +484,12 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
             return 1;
         }
     };
+    if session.socket_path.is_none() {
+        // nobody could reach this VM: no service to report ready
+        render_error("serve could not listen on its session socket");
+        session.close().await;
+        return 1;
+    }
     let line = ready_line(&session);
     let state_file = args.state_file.as_deref().map(PathBuf::from);
     if let Some(path) = &state_file
@@ -415,14 +499,24 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
         session.close().await;
         return 1;
     }
-    {
+    // the handoff: whoever started serve gets the ready line, or serve stops
+    let delivered = {
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}").and_then(|_| out.flush());
+        writeln!(out, "{line}").and_then(|_| out.flush())
+    };
+    if let Err(e) = delivered {
+        render_error(&format!("cannot deliver the ready line ({e}); stopping"));
+        session.close().await;
+        if let Some(path) = &state_file {
+            remove_state_file(path, &line);
+        }
+        return 1;
     }
     if args.detached_child {
-        // the starting process has the line; nothing reads these any more
-        null_fd(0);
-        null_fd(1);
+        // the starting process has the line and stopped listening
+        redirect_fd(0, None);
+        redirect_fd(1, None);
+        redirect_fd(2, args.log.as_deref());
     }
     eprintln!("gondolin serve: session {} running", session.id);
 
@@ -438,45 +532,83 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
         }
     };
     let code = match select2(stopped, select2(stop.recv(), session.snapshotted())).await {
+        // a snapshot stops the VM before it writes the disk: wait for it
+        Either::Left(_) | Either::Right(Either::Right(())) if session.is_snapshotting() => {
+            wait_snapshot(&session).await
+        }
+        Either::Right(Either::Right(())) => wait_snapshot(&session).await,
         Either::Left(exit) => {
             eprintln!("gondolin serve: the VM stopped: {exit}");
             1
         }
         Either::Right(Either::Left(sig)) => {
             eprintln!("gondolin serve: stopping (signal {sig})");
-            sync_guest(&session).await;
-            0
-        }
-        Either::Right(Either::Right(())) => {
-            eprintln!("gondolin serve: the session was snapshotted");
-            0
+            if sync_guest(&session).await { 0 } else { 1 }
         }
     };
     session.close().await;
     if let Some(path) = &state_file {
-        let _ = std::fs::remove_file(path);
+        remove_state_file(path, &line);
     }
     code
 }
 
+/// Waits (bounded) for a snapshot request to be answered; serve then exits
+/// 0 like after a stop (the snapshot holds the disk).
+async fn wait_snapshot(session: &Session) -> i32 {
+    match tokio::time::timeout(SNAPSHOT_TIMEOUT, session.snapshotted()).await {
+        Ok(()) => {
+            eprintln!("gondolin serve: the session was snapshotted");
+            0
+        }
+        Err(_) => {
+            eprintln!("gondolin serve: the snapshot did not finish");
+            1
+        }
+    }
+}
+
 /// Flushes the guest's filesystems before the VM is closed (`vm.close()`
-/// just stops the VMM): what the guest wrote reaches the root disk.
-async fn sync_guest(session: &Session) {
-    let run = session.vm.run(&["/bin/sh", "-c", "sync; sync -f / 2>/dev/null; true"]);
+/// just stops the VMM): what the guest wrote reaches the root disk. A
+/// private command line (absolute paths, no session environment); `false`
+/// when the sync failed or timed out.
+async fn sync_guest(session: &Session) -> bool {
+    let run = session.vm.run(&["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"]);
     match tokio::time::timeout(std::time::Duration::from_millis(STOP_SYNC_TIMEOUT_MS), run).await {
-        Ok(Ok(r)) if r.exit_code == 0 => {}
-        Ok(Ok(r)) => eprintln!("gondolin serve: guest sync exited with {}", r.exit_code),
-        Ok(Err(e)) => eprintln!("gondolin serve: guest sync failed: {e}"),
-        Err(_) => eprintln!("gondolin serve: guest sync timed out"),
+        Ok(Ok(r)) if r.exit_code == 0 => true,
+        Ok(Ok(r)) => {
+            eprintln!(
+                "gondolin serve: guest sync exited with {}: {}",
+                r.exit_code,
+                String::from_utf8_lossy(&r.stderr).trim()
+            );
+            false
+        }
+        Ok(Err(e)) => {
+            eprintln!("gondolin serve: guest sync failed: {e}");
+            false
+        }
+        Err(_) => {
+            eprintln!("gondolin serve: guest sync timed out");
+            false
+        }
     }
 }
 
 /// `--detach`: runs serve again in a new session (no controlling terminal,
 /// its own process group), hands it the configuration and returns once it
-/// printed its ready line (printed here too).
+/// printed its ready line (printed here too). The child's messages go to
+/// `--log` (or to a temporary file); when it fails to start they are
+/// printed here.
 fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
+    use std::io::Seek;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    // a broken configuration fails here, not in the child
+    if let Err(e) = parse_config(text_doc, &super::host_env) {
+        render_error(&e);
+        return 1;
+    }
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -484,15 +616,29 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
             return 1;
         }
     };
-    let stderr = match &args.log {
-        Some(path) => match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            Ok(f) => Stdio::from(f),
+    // a file, not a pipe: the child must not fail writing its messages
+    // when this process is gone
+    let (log_path, temporary) = match &args.log {
+        Some(log) => (std::path::absolute(log).unwrap_or_else(|_| PathBuf::from(log)), false),
+        None => {
+            (std::env::temp_dir().join(format!("gondolin-serve-{}.log", std::process::id())), true)
+        }
+    };
+    let mut log =
+        match std::fs::OpenOptions::new().create(true).append(true).read(true).open(&log_path) {
+            Ok(f) => f,
             Err(e) => {
-                render_error(&format!("cannot open {path}: {e}"));
+                render_error(&format!("cannot open {}: {e}", log_path.display()));
                 return 1;
             }
-        },
-        None => Stdio::null(),
+        };
+    let start = log.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
+    let child_log = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            render_error(&format!("cannot open {}: {e}", log_path.display()));
+            return 1;
+        }
     };
     let mut cmd = Command::new(exe);
     cmd.arg("serve").arg("--config").arg("-").arg(DETACHED_CHILD_FLAG);
@@ -500,7 +646,10 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
         let state = std::path::absolute(state).unwrap_or_else(|_| PathBuf::from(state));
         cmd.arg("--state-file").arg(state);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
+    if !temporary {
+        cmd.arg("--log").arg(&log_path);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(child_log));
     // SAFETY: setsid is async-signal-safe and only affects the child.
     unsafe {
         cmd.pre_exec(|| {
@@ -532,9 +681,20 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
     }
     if line.is_empty() {
         let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-        let hint = args.log.as_deref().map(|l| format!(" (see {l})")).unwrap_or_default();
-        render_error(&format!("serve failed to start{hint}"));
+        let mut messages = String::new();
+        if log.seek(std::io::SeekFrom::Start(start)).is_ok() {
+            let _ = log.read_to_string(&mut messages);
+        }
+        let _ = std::io::stderr().write_all(messages.as_bytes());
+        if temporary {
+            let _ = std::fs::remove_file(&log_path);
+        }
+        render_error("serve failed to start");
         return if status == 0 { 1 } else { status };
+    }
+    if temporary {
+        // the child points its messages elsewhere after the handoff
+        let _ = std::fs::remove_file(&log_path);
     }
     println!("{}", String::from_utf8_lossy(&line));
     0
@@ -627,6 +787,25 @@ mod tests {
         assert!(err(r#"{ "rootDisk": {} }"#).contains("rootDisk.path"));
         assert!(err(r#"{ "mounts": [ { "host": "/a" } ] }"#).contains("mounts[0]"));
         assert!(err(r#"{ "env": ["NOEQUALS"] }"#).contains("env"));
+        // the same refusals as the Node CLI's parser (`serve-config.ts`)
+        assert!(err(r#"{ "vmm": "QEMU" }"#).contains("vmm must be qemu, krun or firecracker"));
+        assert!(err(r#"{ "memory": "lots" }"#).contains("memory must be a size"));
+        assert!(err(r#"{ "rootfs": { "mode": "ram" } }"#).contains("cow, readonly or memory"));
+        assert!(err(r#"{ "rootfs": { "size": "4 G" } }"#).contains("rootfs.size must be a size"));
+        assert!(
+            err(r#"{ "rootDisk": { "path": "/x", "format": "vmdk" } }"#).contains("raw or qcow2")
+        );
+        assert!(err(r#"{ "network": { "dns": "bogus" } }"#).contains("synthetic, trusted or open"));
+        assert!(err(r#"{ "network": { "dnsTrustedServers": ["dns.example"] } }"#).contains("IPv4"));
+        assert!(
+            err(r#"{ "network": { "enabled": false, "allowedHosts": [] } }"#)
+                .contains("network.allowedHosts needs the network")
+        );
+        assert!(
+            err(r#"{ "network": { "disableWebSockets": true, "enabled": false } }"#)
+                .contains("network.disableWebSockets needs the network")
+        );
+        assert!(parse_config(r#"{ "memory": "1536M", "vmm": "qemu" }"#, &no_env).is_ok());
         let secret = |s: &str| err(&format!(r#"{{ "network": {{ "secrets": {{ "T": {s} }} }} }}"#));
         assert!(secret(r#"{ "hosts": ["a"] }"#).contains("exactly one"));
         assert!(

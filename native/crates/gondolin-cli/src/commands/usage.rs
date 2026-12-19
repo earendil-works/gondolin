@@ -171,7 +171,9 @@ Keep one VM running without a terminal. The configuration is a JSON document
 (stdin, or --config FILE). Once the VM runs, serve prints one JSON line
 ({\"session\",\"socket\",\"pid\",\"vmmPid\"}) and registers the session:
 gondolin exec --sock, gondolin attach and gondolin list reach it. SIGTERM or
-SIGINT syncs the guest's disks and stops the VM; SIGHUP is ignored.
+SIGINT (also to the process group) syncs the guest's disks and stops the VM
+(status 1 if the sync failed); SIGHUP is ignored; a snapshot of the session
+ends serve once it is written.
 
 Options:
   --config FILE      Configuration file (- or absent: stdin)
