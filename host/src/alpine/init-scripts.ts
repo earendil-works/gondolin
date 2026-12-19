@@ -569,6 +569,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 root_device="/dev/vda"
 root_fstype="ext4"
+# \`ro\` on the kernel command line: mount the root read-only
+root_ro=0
 gondolin_vsock=0
 # the root disk is a read-only base whose writes go to a tmpfs overlay
 # (gondolin.overlay; the host attaches the disk read-only and nothing is copied)
@@ -582,6 +584,12 @@ if [ -r /proc/cmdline ]; then
         ;;
       rootfstype=*)
         root_fstype="\${arg#rootfstype=}"
+        ;;
+      ro)
+        root_ro=1
+        ;;
+      rw)
+        root_ro=0
         ;;
       gondolin.overlay)
         gondolin_overlay=1
@@ -633,15 +641,40 @@ if ! wait_for_block "\${root_device}"; then
   exec sh
 fi
 
-# read-only mount of the root disk; a journaled disk that needs recovery
-# (its VM crashed) cannot be replayed on a read-only device, so it is mounted
-# without replaying the journal (noload) rather than not at all
-mount_root_readonly() {
-  if mount -t "\${root_fstype}" -o ro "\${root_device}" "$1" > /dev/null 2>&1; then
-    return 0
+# an error that must reach the console even with \`quiet\`
+log_error() {
+  if [ -n "\${CONSOLE}" ]; then
+    printf "%s\\n" "$*" > "\${CONSOLE}" 2>/dev/null || printf "%s\\n" "$*"
+  else
+    printf "%s\\n" "$*"
   fi
-  log "[initramfs] mounting \${root_device} read-only without journal replay"
-  mount -t "\${root_fstype}" -o ro,noload "\${root_device}" "$1"
+}
+
+# the root disk's device is read-only (rootfs.mode readonly attaches the
+# image itself read-only)
+root_device_ro() {
+  [ "$(cat "/sys/block/\${root_device##*/}/ro" 2>/dev/null)" = 1 ]
+}
+
+# mounts the root disk at $1: read-only when $2 is \`ro\`, when the kernel
+# command line says
+# \`ro\` (gondolind's read-only views: the device below takes the journal
+# replay, nothing reaches the disk itself) or when the device is read-only,
+# read-write otherwise. The journal is always replayed: a disk that cannot
+# be mounted that way fails the boot instead of coming up stale or silently
+# read-only
+mount_root() {
+  root_opts=rw
+  if [ "\${2:-}" = ro ] || [ "\${root_ro}" = 1 ] || root_device_ro; then
+    root_opts=ro
+  fi
+  if ! root_err=$(mount -t "\${root_fstype}" -o "\${root_opts}" "\${root_device}" "$1" 2>&1); then
+    log_error "[initramfs] cannot mount \${root_device} (\${root_opts}): \${root_err}"
+    if root_device_ro; then
+      log_error "[initramfs] a read-only root disk whose journal needs replaying cannot be mounted; boot it read-write once, or read-only through a gondolind that attaches read-only disks below a throwaway layer"
+    fi
+    return 1
+  fi
 }
 
 # overlay root: the read-only disk under a tmpfs that takes the writes (and
@@ -649,7 +682,7 @@ mount_root_readonly() {
 mount_overlay_root() {
   modprobe overlay > /dev/null 2>&1 || true
   mkdir -p /lower /overlay
-  mount_root_readonly /lower || return 1
+  mount_root /lower ro || return 1
   if mount -t tmpfs -o mode=0755 tmpfs /overlay \
     && mkdir -p /overlay/upper /overlay/work \
     && mount -t overlay overlay \
@@ -668,14 +701,7 @@ else
   if [ "\${gondolin_overlay}" = 1 ]; then
     log "[initramfs] overlay root failed, mounting \${root_device} directly"
   fi
-  # a read-only disk (rootfs.mode readonly, rootDiskReadOnly) fails the
-  # read-write mount
-  if mount -t "\${root_fstype}" "\${root_device}" /newroot > /dev/null 2>&1; then
-    :
-  elif mount_root_readonly /newroot; then
-    log "[initramfs] \${root_device} mounted read-only"
-  else
-    log "[initramfs] failed to mount \${root_device}"
+  if ! mount_root /newroot; then
     exec sh
   fi
 fi
