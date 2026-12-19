@@ -248,12 +248,15 @@ pub const Session = struct {
     }
 
     /// Send `signo` to the command's process group (it is a session leader, so
-    /// this also reaches the processes it started). Signals for a group that
-    /// is already gone are ignored.
+    /// this also reaches the processes it started). Right after the fork the
+    /// child may not have called `setsid` yet, so there is no such group: the
+    /// child itself gets the signal then (it has started nothing yet). Signals
+    /// for a command that is already gone are ignored.
     pub fn signal(self: *Session, signo: u32) error{InvalidSignal}!void {
         if (signo == 0 or signo > 64) return error.InvalidSignal;
         if (self.pid <= 0) return;
-        sys.killGroup(self.pid, @fromBackingInt(@intCast(signo)));
+        const sig: sys.SIG = @fromBackingInt(@intCast(signo));
+        if (!sys.killGroup(self.pid, sig)) sys.kill(self.pid, sig);
     }
 
     pub fn resize(self: *Session, size: protocol.PtyResize) void {

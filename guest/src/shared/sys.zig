@@ -468,9 +468,10 @@ pub fn kill(pid: pid_t, sig: SIG) void {
     _ = linux.kill(pid, sig);
 }
 
-/// Signal every process in process group `pgid`.
-pub fn killGroup(pgid: pid_t, sig: SIG) void {
-    _ = linux.kill(-pgid, sig);
+/// Signal every process in process group `pgid`; false when no process is
+/// in that group (`ESRCH`)
+pub fn killGroup(pgid: pid_t, sig: SIG) bool {
+    return linux.errno(linux.kill(-pgid, sig)) != .SRCH;
 }
 
 pub fn dup2(old: fd_t, new: fd_t) Unexpected!void {
