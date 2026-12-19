@@ -471,7 +471,8 @@ const vm = await VM.create({
 
 The context carries `op` (`open`, `read`, `write`, `release`, `lstat`,
 `mkdir`, `rename`, ...) and, where they apply, `path`, `oldPath`/`newPath`
-(`rename`, `link`), `flags`, `mode`, `offset`, `length` and `size`. Hooks are
+(`rename`, `link`), `target` (`symlink`), `flags`, `mode`, `offset`, `length`
+and `size`. Hooks are
 useful for auditing what the guest accessed, collecting metrics and debugging
 unexpected file reads. `vm.fs` calls on mounts served by your process run the
 hooks in-process too.

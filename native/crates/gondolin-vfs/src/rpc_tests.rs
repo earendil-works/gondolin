@@ -924,7 +924,8 @@ async fn resync_after_garbage_body() {
     assert_eq!(r.err, 0);
 }
 
-/// Backend recording hooks; denies `open` of `/blocked.txt` for writing.
+/// Backend recording hooks; denies `open` of `/blocked.txt` for writing and
+/// creating a symlink named `commondir`.
 #[derive(Default)]
 struct HookBackend {
     seen: std::sync::Mutex<Vec<HookContext>>,
@@ -944,6 +945,10 @@ impl ObjectBackend for HookBackend {
             if ctx.op == "open"
                 && ctx.path.as_deref() == Some("/blocked.txt")
                 && ctx.flags.as_deref().is_some_and(|f| f.contains('w') || f.contains('a'))
+            {
+                return Err(VfsError::new(errno::EACCES, "blocked"));
+            }
+            if ctx.op == "symlink" && ctx.path.as_deref().is_some_and(|p| p.ends_with("/commondir"))
             {
                 return Err(VfsError::new(errno::EACCES, "blocked"));
             }
@@ -1005,6 +1010,16 @@ async fn before_hooks_and_events_body() {
     g.call("unlink", vec![("parent_ino", int(dir)), ("name", text("hello-renamed.txt"))])
         .await
         .ok();
+    // symlink creation goes through the hook (#220): a denied name is not created
+    let symlink = |name: &'static str| {
+        vec![("parent_ino", int(dir)), ("name", text(name)), ("target", text("/elsewhere"))]
+    };
+    let r = g.call("symlink", symlink("commondir")).await;
+    assert_eq!(r.err, errno::EACCES as u64);
+    let r = g.call("lookup", vec![("parent_ino", int(dir)), ("name", text("commondir"))]).await;
+    assert_eq!(r.err, errno::ENOENT as u64);
+    let r = g.call("symlink", symlink("allowed-link")).await;
+    assert_eq!(r.err, 0);
     let seen = backend.seen.lock().unwrap().clone();
     let has =
         |op: &str, path: &str| seen.iter().any(|c| c.op == op && c.path.as_deref() == Some(path));
@@ -1016,6 +1031,9 @@ async fn before_hooks_and_events_body() {
     assert!(seen.iter().any(|c| c.op == "rename"
         && c.old_path.as_deref() == Some("/fuse-e2e/hello.txt")
         && c.new_path.as_deref() == Some("/fuse-e2e/hello-renamed.txt")));
+    assert!(seen.iter().any(|c| c.op == "symlink"
+        && c.path.as_deref() == Some("/fuse-e2e/allowed-link")
+        && c.target.as_deref() == Some("/elsewhere")));
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
         events.push(e);
@@ -1025,6 +1043,9 @@ async fn before_hooks_and_events_body() {
     );
     assert!(events.iter().any(|e| e.ctx.op == "write" && e.bytes == Some(9)));
     assert!(events.iter().any(|e| e.ctx.op == "unlink"));
+    assert!(events.iter().any(|e| e.ctx.op == "symlink"
+        && e.ctx.path.as_deref() == Some("/fuse-e2e/allowed-link")
+        && e.error.is_none()));
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
 }
 

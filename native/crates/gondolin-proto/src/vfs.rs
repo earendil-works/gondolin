@@ -404,6 +404,8 @@ gondolin_wire::wire_struct! {
         pub length: Option<u64>,
         /// size in `bytes` (`truncate`)
         pub size: Option<u64>,
+        /// link target as given by the guest (`symlink`)
+        pub target: Option<String>,
     }
 }
 

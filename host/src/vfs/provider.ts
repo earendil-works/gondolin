@@ -29,6 +29,8 @@ export type VfsHookContext = {
   length?: number;
   /** size in `bytes` */
   size?: number;
+  /** link target as given by the caller (`symlink`) */
+  target?: string;
   /** payload bytes */
   data?: Buffer;
   /** operation result */
@@ -529,20 +531,26 @@ export class SandboxVfsProvider
     if (this.readonly) {
       throw createErrnoError(ERRNO.EROFS, "symlink", path);
     }
+    await this.runBefore({ op: "symlink", path, target });
     if (this.backend.symlink) {
-      return this.backend.symlink(target, path, type);
+      await this.backend.symlink(target, path, type);
+    } else {
+      await super.symlink(target, path, type);
     }
-    return super.symlink(target, path, type);
+    await this.runAfter({ op: "symlink", path, target });
   }
 
   symlinkSync(target: string, path: string, type?: string) {
     if (this.readonly) {
       throw createErrnoError(ERRNO.EROFS, "symlink", path);
     }
+    this.runBeforeSync({ op: "symlink", path, target });
     if (this.backend.symlinkSync) {
-      return this.backend.symlinkSync(target, path, type);
+      this.backend.symlinkSync(target, path, type);
+    } else {
+      super.symlinkSync(target, path, type);
     }
-    return super.symlinkSync(target, path, type);
+    this.runAfterSync({ op: "symlink", path, target });
   }
 
   async realpath(path: string, options?: object) {

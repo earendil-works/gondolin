@@ -5,7 +5,7 @@
 //!
 //! The hooked operations and their contexts match `SandboxVfsProvider`: path
 //! ops `open`, `stat`, `lstat`, `readdir`, `mkdir`, `rmdir`, `unlink`,
-//! `rename`, `link`, `chmod`, `truncate`, `statfs` and handle ops `read`,
+//! `rename`, `link`, `symlink`, `chmod`, `truncate`, `statfs` and handle ops `read`,
 //! `write`, `stat`, `truncate`, `release`.
 
 use crate::BoxFuture;
@@ -208,7 +208,10 @@ impl Provider for HookedProvider {
     }
 
     fn symlink<'a>(&'a self, target: &'a str, path: &'a str) -> BoxFuture<'a, VfsResult<()>> {
-        Box::pin(async move { self.inner.symlink(target, path).await })
+        Box::pin(async move {
+            let c = HookContext { target: Some(target.into()), ..ctx("symlink", path) };
+            self.hooks.run(c, self.inner.symlink(target, path)).await
+        })
     }
 
     fn readlink<'a>(&'a self, path: &'a str) -> BoxFuture<'a, VfsResult<String>> {

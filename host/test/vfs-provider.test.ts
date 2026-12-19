@@ -150,6 +150,43 @@ test("SandboxVfsProvider chmod delegates and emits hooks", async () => {
   ]);
 });
 
+test("SandboxVfsProvider symlink runs hooks and a denying hook blocks it", async () => {
+  const provider = new MemoryProvider();
+  provider.mkdirSync!("/.git");
+  const events: string[] = [];
+
+  const vfs = new SandboxVfsProvider(provider, {
+    before: (ctx) => {
+      events.push(`before:${ctx.op}:${ctx.path}:${ctx.target}`);
+      if (ctx.op === "symlink" && ctx.path?.startsWith("/.git/")) {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      }
+    },
+    after: (ctx) => {
+      events.push(`after:${ctx.op}:${ctx.path}`);
+    },
+  });
+
+  await vfs.symlink("target.txt", "/link");
+  assert.equal(await vfs.readlink("/link"), "target.txt");
+  await assert.rejects(vfs.symlink("/elsewhere", "/.git/commondir"), {
+    code: "EACCES",
+  });
+  assert.throws(() => vfs.symlinkSync("/elsewhere", "/.git/commondir"), {
+    code: "EACCES",
+  });
+  await assert.rejects(vfs.lstat("/.git/commondir"), { code: "ENOENT" });
+  assert.deepEqual(
+    events.filter((e) => e.includes("symlink")),
+    [
+      "before:symlink:/link:target.txt",
+      "after:symlink:/link",
+      "before:symlink:/.git/commondir:/elsewhere",
+      "before:symlink:/.git/commondir:/elsewhere",
+    ],
+  );
+});
+
 test("SandboxVfsProvider chmod returns ENOSYS without backend support", async () => {
   const backend = new MemoryProvider();
   const provider = new Proxy(backend as any, {

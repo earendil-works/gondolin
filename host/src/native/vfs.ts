@@ -845,6 +845,7 @@ function hookContext(p: any): VfsHookContext {
   if (p.offset !== undefined) ctx.offset = int(p.offset);
   if (p.length !== undefined) ctx.length = int(p.length);
   if (p.size !== undefined) ctx.size = int(p.size);
+  if (typeof p.target === "string") ctx.target = p.target;
   return ctx;
 }
 
