@@ -633,12 +633,23 @@ if ! wait_for_block "\${root_device}"; then
   exec sh
 fi
 
+# read-only mount of the root disk; a journaled disk that needs recovery
+# (its VM crashed) cannot be replayed on a read-only device, so it is mounted
+# without replaying the journal (noload) rather than not at all
+mount_root_readonly() {
+  if mount -t "\${root_fstype}" -o ro "\${root_device}" "$1" > /dev/null 2>&1; then
+    return 0
+  fi
+  log "[initramfs] mounting \${root_device} read-only without journal replay"
+  mount -t "\${root_fstype}" -o ro,noload "\${root_device}" "$1"
+}
+
 # overlay root: the read-only disk under a tmpfs that takes the writes (and
 # goes with the VM)
 mount_overlay_root() {
   modprobe overlay > /dev/null 2>&1 || true
   mkdir -p /lower /overlay
-  mount -t "\${root_fstype}" -o ro "\${root_device}" /lower || return 1
+  mount_root_readonly /lower || return 1
   if mount -t tmpfs -o mode=0755 tmpfs /overlay \
     && mkdir -p /overlay/upper /overlay/work \
     && mount -t overlay overlay \
@@ -657,7 +668,13 @@ else
   if [ "\${gondolin_overlay}" = 1 ]; then
     log "[initramfs] overlay root failed, mounting \${root_device} directly"
   fi
-  if ! mount -t "\${root_fstype}" "\${root_device}" /newroot; then
+  # a read-only disk (rootfs.mode readonly, rootDiskReadOnly) fails the
+  # read-write mount
+  if mount -t "\${root_fstype}" "\${root_device}" /newroot > /dev/null 2>&1; then
+    :
+  elif mount_root_readonly /newroot; then
+    log "[initramfs] \${root_device} mounted read-only"
+  else
     log "[initramfs] failed to mount \${root_device}"
     exec sh
   fi
