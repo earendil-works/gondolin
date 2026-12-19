@@ -224,6 +224,11 @@ export function spawnNativeConnection(
     stdio: ["pipe", "pipe", "pipe"],
     env: options.env,
     cwd: options.cwd,
+    // its own process group (and session): a terminal's Ctrl-C or hangup,
+    // or a supervisor's signal to this process's group, reaches this process
+    // (which can stop its VMs cleanly) but not the daemon; the daemon still
+    // ends when this process does (its stdin closes)
+    detached: true,
   });
   const exited = new Promise<{ code: number | null; signal?: string | null }>(
     (resolve) => {

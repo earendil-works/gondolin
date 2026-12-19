@@ -112,6 +112,11 @@ impl VmmProcess {
     ) -> std::io::Result<Self> {
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // its own process group: a terminal's Ctrl-C or hangup, or a
+        // supervisor's signal to the controller's group, must reach the
+        // controller (which stops the VM cleanly), not the VMM; the VMM
+        // still dies with the daemon (PDEATHSIG, the watchdog)
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let netns = extra.netns;
         #[cfg(target_os = "linux")]
         {
@@ -333,13 +338,15 @@ fn start_watchdog(
     exe: std::io::Result<std::path::PathBuf>,
     pid: u32,
 ) -> std::io::Result<std::process::Child> {
-    Command::new(exe?)
-        .arg("--vmm-watchdog")
+    let mut cmd = Command::new(exe?);
+    cmd.arg("--vmm-watchdog")
         .arg(pid.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    // like the VMM: only the daemon's exit (stdin EOF) may end it
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn()
 }
 
 /// Body of `gondolind --vmm-watchdog <pid>`: SIGKILLs `pid` when stdin reaches
