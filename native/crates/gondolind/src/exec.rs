@@ -121,6 +121,9 @@ impl ExecState {
     }
 }
 
+/// Linux `SIGKILL`: what a command gets when its client goes away
+const KILL_SIGNAL: u32 = 9;
+
 fn clamp_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
@@ -134,14 +137,36 @@ fn optional_window(f: &Fields<'_>, key: &str) -> Result<Option<u32>, ()> {
 }
 
 impl Session {
-    /// `disconnectClient`: forget the client's execs (they keep running in the
-    /// guest) and queued exec starts.
+    /// `disconnectClient`: forget the client's execs and queued exec starts.
+    /// A started command loses its only reader and writer with the client, so
+    /// it is killed with the processes it started (SIGKILL to its process
+    /// group, like aborting `vm.exec`); its id stays reserved until the guest
+    /// reports its end.
     pub(crate) fn disconnect_client(&mut self, client: ClientId) {
         self.clients.shift_remove(&client);
         let owned: Vec<u32> =
             self.x.inflight.iter().filter(|(_, c)| **c == client).map(|(id, _)| *id).collect();
+        let can_signal = self.guest_features.iter().any(|f| f == "exec_signal");
         for id in owned {
+            let started = self.x.started_execs.contains(&id);
+            let stdin = self.x.stdin_allowed.contains(&id);
             self.x.forget(id);
+            if !started {
+                continue;
+            }
+            if self.debug_enabled("exec") {
+                self.emit_debug("exec", format!("exec id={id} lost its client: killing it"));
+            }
+            if can_signal {
+                self.x.queued_signals.insert(id, KILL_SIGNAL);
+                if !self.flush_signal_for(id) {
+                    self.x.io_flush_scheduled = true;
+                }
+            } else if stdin {
+                // older guests cannot signal: end the input at least (a
+                // command serving its stdin ends with it); best effort
+                let _ = self.guest_send("stdin_data", id, StdinData { data: &[], eof: true });
+            }
         }
         self.x.exec_queue.retain(|e| e.client != client);
     }

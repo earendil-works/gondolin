@@ -449,6 +449,46 @@ fn disconnect_keeps_started_ids_reserved_until_guest_finishes() {
 }
 
 #[test]
+fn disconnect_kills_the_clients_started_commands() {
+    let mut h = Harness::new(Limits::default());
+    h.guest("vfs_ready", 0, map(vec![("features", Value::Array(vec![text("exec_signal")]))]));
+    h.open(1);
+    h.open(2);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(2, 12, vec![]);
+    h.guest_frames();
+    // retried once the guest channel drains
+    h.jam();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    assert!(h.guest_frames().is_empty());
+    h.s.handle_event(crate::session::Event::GuestWritable);
+    h.s.after_event();
+    let frames = h.guest_frames();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!((frames[0].0.as_str(), frames[0].1), ("exec_signal", 11));
+    assert_eq!(Fields::of(&frames[0].2).int("signal"), Some(9));
+    // the other client's command is left alone
+    assert!(h.s.x.inflight.contains_key(&12));
+    assert!(h.s.x.started_execs.contains(&11));
+    h.guest("exec_response", 11, map(vec![("exit_code", int(137)), ("signal", int(9))]));
+    assert!(!h.s.x.started_execs.contains(&11));
+}
+
+#[test]
+fn disconnect_ends_the_input_of_commands_on_guests_without_exec_signal() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(1, 12, vec![("stdin", Value::Bool(false))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    let frames = h.guest_frames();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!((frames[0].0.as_str(), frames[0].1), ("stdin_data", 11));
+    assert_eq!(Fields::of(&frames[0].2).get("eof"), Some(&Value::Bool(true)));
+}
+
+#[test]
 fn exec_window_is_forwarded_only_for_the_owner() {
     let mut h = Harness::new(Limits::default());
     h.open(1);
