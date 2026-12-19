@@ -13,6 +13,8 @@ use crate::vm::Vm;
 pub struct Session {
     pub vm: Arc<Vm>,
     pub id: String,
+    /// the session IPC socket (absent when the session is not attachable)
+    pub socket_path: Option<String>,
     ipc: Option<IpcServer>,
     snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
     /// a snapshot request is being served (the VM stops underneath the command)
@@ -57,6 +59,7 @@ impl Session {
                 max_stdin_bytes: vm.prepared.configure["limits"]["max_stdin_bytes"]
                     .as_u64()
                     .map_or(64 * 1024, |n| n as usize),
+                default_env: vm.prepared.env.clone(),
             },
         );
         // like the Node CLI, a session without IPC still runs (it just
@@ -72,6 +75,7 @@ impl Session {
         Ok(Session {
             vm,
             id,
+            socket_path: ipc.is_some().then(|| info.socket_path.clone()),
             ipc,
             snapshot_done: tokio::sync::Mutex::new(snapshot_done),
             snapshotting,

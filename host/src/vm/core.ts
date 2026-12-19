@@ -1510,6 +1510,7 @@ fi
         },
         {
           maxStdinBytes: this.resolvedSandboxOptions.maxStdinBytes,
+          defaultEnv: this.defaultEnv,
           onSnapshot: async (message) => {
             const checkpoint = await this.checkpointInternal(message.path, {
               keepSessionIpc: true,

@@ -1,4 +1,4 @@
-type EnvInput = string[] | Record<string, string>;
+export type EnvInput = string[] | Record<string, string>;
 
 export function resolveEnvNumber(name: string, fallback: number) {
   const raw = process.env[name];

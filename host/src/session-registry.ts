@@ -19,6 +19,7 @@ import {
   type SnapshotResponseMessage,
   type StdinCommandMessage,
 } from "./sandbox/control-protocol.ts";
+import { type EnvInput, mergeEnvInputs } from "./utils/env.ts";
 import { errorMessage } from "./utils/error.ts";
 
 const SESSIONS_DIR =
@@ -376,6 +377,8 @@ type SessionIpcServerHandlers = {
   onSnapshot?: (
     message: SnapshotCommandMessage,
   ) => Promise<SessionSnapshotResult>;
+  /** the session's default environment, merged in front of each command's own (as `vm.exec()` does) */
+  defaultEnv?: EnvInput;
 };
 
 export class SessionIpcServer {
@@ -626,8 +629,9 @@ export class SessionIpcServer {
         return;
       }
 
+      const env = mergeEnvInputs(this.handlers.defaultEnv, message.env);
       try {
-        conn.send({ ...message, id: internalId });
+        conn.send({ ...message, id: internalId, ...(env ? { env } : {}) });
       } catch (err) {
         externalToInternal.delete(message.id);
         internalToExternal.delete(internalId);

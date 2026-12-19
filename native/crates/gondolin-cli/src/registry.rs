@@ -330,6 +330,9 @@ pub struct IpcContext {
     /// the session's stdin chunk limit in `bytes` (`max_stdin_bytes`):
     /// larger client messages are split
     pub max_stdin_bytes: usize,
+    /// the session's default environment (`KEY=VALUE`), merged in front of
+    /// each command's own like `vm.exec()` does
+    pub default_env: Vec<String>,
 }
 
 /// `data` in chunks of at most `limit` bytes, each with whether it is the
@@ -565,6 +568,17 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     obj.remove("type");
                     obj.insert("id", internal);
                     obj.insert("client", c);
+                    if !ctx.default_env.is_empty() {
+                        let own: Vec<String> = obj
+                            .get("env")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter().filter_map(|e| e.as_text().map(str::to_string)).collect()
+                            })
+                            .unwrap_or_default();
+                        let env = crate::vm::merge_env(&ctx.default_env, &own);
+                        obj.insert("env", gondolin_wire::value!(env));
+                    }
                 }
                 ctx.engine.send("exec", &crate::configure::json_to_cbor(&payload)).await;
             }
