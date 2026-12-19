@@ -39,7 +39,7 @@ function run(
         ...process.env,
         GONDOLIN_VMM: "qemu",
         ...env,
-        GONDOLIN_GUEST_DIR: guestDir!,
+        ...(guestDir ? { GONDOLIN_GUEST_DIR: guestDir } : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -332,6 +332,33 @@ const cases: Case[] = [
     },
   },
   {
+    name: "serve takes a root disk's format from its extension",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-disk-format", { rootDisk: { path: rootDisk } }),
+    ],
+    check: (out) => {
+      assert.equal(out.configure.vm.root_disk.format, "raw");
+    },
+  },
+  {
+    name: "serve never grows the image's own rootfs",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-base-grow", {
+        rootDisk: {
+          path: path.join(guestDir ?? "/nonexistent", "rootfs.ext4"),
+        },
+        rootfs: { size: "4G" },
+      }),
+    ],
+    error: "rootfs.size refuses to resize the base rootfs image",
+  },
+  {
     name: "serve refuses unknown settings",
     args: [
       "serve",
@@ -410,4 +437,81 @@ for (const c of cases) {
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Serve configurations both CLIs refuse with the same message. They are
+ * refused before any image is resolved, so these run without guest assets.
+ */
+const serveRefusals: Array<[string, unknown, string]> = [
+  ["unknown vmm", { vmm: "qeum" }, "vmm must be qemu, krun or firecracker"],
+  [
+    "vmm is case-sensitive",
+    { vmm: "QEMU" },
+    "vmm must be qemu, krun or firecracker",
+  ],
+  ["memory", { memory: "lots" }, "memory must be a size such as 512M or 2G"],
+  [
+    "rootfs size",
+    { rootfs: { size: "big" } },
+    "rootfs.size must be a size such as 512M or 2G",
+  ],
+  [
+    "rootfs mode",
+    { rootfs: { mode: "ram" } },
+    "rootfs.mode must be cow, readonly or memory",
+  ],
+  [
+    "root disk format",
+    { rootDisk: { path: "/x.img", format: "vmdk" } },
+    "rootDisk.format must be raw or qcow2",
+  ],
+  [
+    "dns",
+    { network: { dns: "bogus" } },
+    "network.dns must be synthetic, trusted or open",
+  ],
+  [
+    "trusted servers",
+    { network: { dns: "trusted", dnsTrustedServers: ["dns.example"] } },
+    "network.dnsTrustedServers must list IPv4 addresses",
+  ],
+  [
+    "an empty allowlist without a network",
+    { network: { enabled: false, allowedHosts: [] } },
+    "network.allowedHosts needs the network (network.enabled is false)",
+  ],
+  [
+    "dns without a network",
+    { network: { enabled: false, dns: "open" } },
+    "network.dns needs the network (network.enabled is false)",
+  ],
+  ["a misspelt key", { netwrok: {} }, "config.netwrok is not a known setting"],
+];
+
+for (const [name, config, message] of serveRefusals) {
+  test(`cli configure parity: serve refuses ${name}`, {
+    skip: cli
+      ? false
+      : "static gondolin CLI not built (cargo build -p gondolin-cli)",
+    timeout: 60_000,
+  }, async () => {
+    const file = serveConfig(`refuse-${name.replace(/\W+/g, "-")}`, config);
+    const args = ["serve", "--print-configure", "--config", file];
+    const [node, native] = await Promise.all([
+      run(process.execPath, [nodeCli, ...args], {}),
+      run(cli!, args, {}),
+    ]);
+    for (const [which, r] of [
+      ["node", node],
+      ["native", native],
+    ] as const) {
+      assert.notEqual(r.code, 0, `${which} accepted it: ${r.stdout}`);
+      assert.match(
+        r.stderr,
+        new RegExp(escapeRegExp(`invalid serve configuration: ${message}`)),
+        `${which}: ${r.stderr}`,
+      );
+    }
+  });
 }

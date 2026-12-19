@@ -77,6 +77,25 @@ test("serve config: refusals", () => {
   err('{ "rootDisk": {} }', /rootDisk\.path/);
   err('{ "mounts": [ { "host": "/a" } ] }', /mounts\[0\]/);
   err('{ "env": ["NOEQUALS"] }', /env/);
+  // the same refusals as the static CLI's parser (serve.rs)
+  err('{ "vmm": "QEMU" }', /vmm must be qemu, krun or firecracker/);
+  err('{ "memory": "lots" }', /memory must be a size/);
+  err('{ "rootfs": { "mode": "ram" } }', /cow, readonly or memory/);
+  err('{ "rootfs": { "size": "4 G" } }', /rootfs\.size must be a size/);
+  err('{ "rootDisk": { "path": "/x", "format": "vmdk" } }', /raw or qcow2/);
+  err('{ "network": { "dns": "bogus" } }', /synthetic, trusted or open/);
+  err('{ "network": { "dnsTrustedServers": ["dns.example"] } }', /IPv4/);
+  err(
+    '{ "network": { "enabled": false, "allowedHosts": [] } }',
+    /network\.allowedHosts needs the network/,
+  );
+  err(
+    '{ "network": { "disableWebSockets": true, "enabled": false } }',
+    /network\.disableWebSockets needs the network/,
+  );
+  assert.doesNotThrow(() =>
+    parseServeConfig('{ "memory": "1536M", "vmm": "qemu" }', noEnv),
+  );
   const secret = (s: string, match: RegExp) =>
     err(`{ "network": { "secrets": { "T": ${s} } } }`, match);
   secret('{ "hosts": ["a"] }', /exactly one/);
