@@ -40,6 +40,28 @@ gondolin_wire::wire_encode! {
 /// (`krun_add_virtiofs_socket`, `host/krun-runner/patches`).
 pub const CAP_VIRTIOFS_SOCKET: &str = "virtiofs-socket";
 
+/// Runner capability: the VM never gets libkrun's implicit vsock device,
+/// whose TSI would hand the guest unmediated host sockets when no network
+/// device is added
+pub const CAP_NO_TSI: &str = "no-tsi";
+
+/// Refuses a runner that would give a VM without a network device the
+/// host's network: runners before `no-tsi` leave libkrun's implicit vsock
+/// with TSI on in that case. With a network device libkrun adds no TSI.
+pub fn check_network_isolation(
+    runner: &str,
+    capabilities: &[String],
+    has_net_device: bool,
+) -> Result<(), String> {
+    if has_net_device || capabilities.iter().any(|c| c == CAP_NO_TSI) {
+        return Ok(());
+    }
+    Err(format!(
+        "{runner} lacks the {CAP_NO_TSI} capability: without a network device its VM would reach \
+         the host's network unmediated (libkrun TSI); update the krun runner to match gondolind"
+    ))
+}
+
 /// Optional features of the runner binary, one per line of
 /// `--capabilities` (none for runners without that option). Cached in memory
 /// per binary (path, size, mtime). Blocking.
@@ -212,6 +234,19 @@ mod tests {
             vec!["virtiofs-socket", "other"]
         );
         assert!(runner_capabilities("/nonexistent/gondolin-krun-runner").is_empty());
+    }
+
+    #[test]
+    fn network_isolation() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let old = caps(&["virtiofs-socket"]);
+        let err = check_network_isolation("runner", &old, false).unwrap_err();
+        assert!(err.contains("no-tsi"), "{err}");
+        assert!(check_network_isolation("runner", &[], false).is_err());
+        // libkrun adds no TSI next to a network device
+        assert!(check_network_isolation("runner", &old, true).is_ok());
+        let new = caps(&["virtiofs-socket", "no-tsi"]);
+        assert!(check_network_isolation("runner", &new, false).is_ok());
     }
 
     #[test]

@@ -1476,11 +1476,17 @@ impl Session {
                 &rt.dir.0,
             )
             .map_err(StartError::Fatal)?;
+            let program = crate::krun::runner_path(&cfg.vm);
+            crate::krun::check_network_isolation(
+                &program,
+                &crate::krun::runner_capabilities(&program),
+                net_socket.is_some(),
+            )
+            .map_err(StartError::Fatal)?;
             let path = rt.dir.0.join(format!("krun-{generation}.json"));
             let json = gondolin_wire::json::to_string(&gondolin_wire::ToValue::to_value(&runner));
             std::fs::write(&path, json)
                 .map_err(|e| StartError::Fatal(format!("cannot write krun config: {e}")))?;
-            let program = crate::krun::runner_path(&cfg.vm);
             (program, vec!["--config".to_string(), path.display().to_string()])
         } else {
             let virtiofs = rt.virtiofs.as_ref().map(|v| qemu::VirtioFsArgs {
