@@ -448,13 +448,36 @@ fn disconnect_keeps_started_ids_reserved_until_guest_finishes() {
     assert!(!h.s.x.started_execs.contains(&11));
 }
 
+fn frame_summary(frames: &[(String, u32, Value)]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|(t, id, p)| {
+            let f = Fields::of(p);
+            match t.as_str() {
+                "exec_signal" => format!("signal {id} {}", f.int("signal").unwrap_or(0)),
+                "stdin_data" => format!("eof {id} {}", f.get("eof") == Some(&Value::Bool(true))),
+                "exec_window" => format!(
+                    "window {id} {} {}",
+                    f.int("stdout").unwrap_or(0),
+                    f.int("stderr").unwrap_or(0)
+                ),
+                other => format!("{other} {id}"),
+            }
+        })
+        .collect()
+}
+
+/// A disconnect hangs the client's started commands up: stdin end, SIGHUP,
+/// output credit to drain; SIGKILL once the grace runs out unless the
+/// command ended. Other clients' commands are left alone.
 #[test]
-fn disconnect_kills_the_clients_started_commands() {
+fn disconnect_hangs_up_the_clients_started_commands() {
     let mut h = Harness::new(Limits::default());
     h.guest("vfs_ready", 0, map(vec![("features", Value::Array(vec![text("exec_signal")]))]));
     h.open(1);
     h.open(2);
     h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(1, 13, vec![("stdin", Value::Bool(false))]);
     h.exec(2, 12, vec![]);
     h.guest_frames();
     // retried once the guest channel drains
@@ -463,15 +486,40 @@ fn disconnect_kills_the_clients_started_commands() {
     assert!(h.guest_frames().is_empty());
     h.s.handle_event(crate::session::Event::GuestWritable);
     h.s.after_event();
-    let frames = h.guest_frames();
-    assert_eq!(frames.len(), 1, "{frames:?}");
-    assert_eq!((frames[0].0.as_str(), frames[0].1), ("exec_signal", 11));
-    assert_eq!(Fields::of(&frames[0].2).int("signal"), Some(9));
+    let mb = 1024 * 1024;
+    assert_eq!(
+        frame_summary(&h.guest_frames()),
+        vec![
+            format!("window 11 {mb} {mb}"),
+            format!("window 13 {mb} {mb}"),
+            "eof 11 true".to_string(),
+            "signal 11 1".to_string(),
+            "signal 13 1".to_string(),
+        ]
+    );
     // the other client's command is left alone
     assert!(h.s.x.inflight.contains_key(&12));
-    assert!(h.s.x.started_execs.contains(&11));
-    h.guest("exec_response", 11, map(vec![("exit_code", int(137)), ("signal", int(9))]));
+    // dropped output comes back as credit
+    h.guest(
+        "exec_output",
+        13,
+        map(vec![("stream", text("stderr")), ("data", Value::Bytes(vec![b'x'; 300]))]),
+    );
+    assert!(h.controller_frames().iter().all(|f| f.t != "exec_output"));
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["window 13 0 300"]);
+    // 11 ends within the grace, 13 does not
+    h.guest("exec_response", 11, map(vec![("exit_code", int(129)), ("signal", int(1))]));
     assert!(!h.s.x.started_execs.contains(&11));
+    let token = |h: &Harness, id: u32| *h.s.x.orphans.get(&id).unwrap();
+    let t13 = token(&h, 13);
+    h.s.orphan_kill(11, t13);
+    h.s.orphan_kill(13, t13 + 1); // a stale timer
+    assert!(h.guest_frames().is_empty());
+    h.s.orphan_kill(13, t13);
+    h.s.after_event();
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["signal 13 9"]);
+    h.guest("exec_response", 13, map(vec![("exit_code", int(137)), ("signal", int(9))]));
+    assert!(h.s.x.orphans.is_empty() && !h.s.x.started_execs.contains(&13));
 }
 
 #[test]
@@ -481,11 +529,18 @@ fn disconnect_ends_the_input_of_commands_on_guests_without_exec_signal() {
     h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
     h.exec(1, 12, vec![("stdin", Value::Bool(false))]);
     h.guest_frames();
+    h.jam();
     h.msg("client_close", 0, map(vec![("client", int(1))]));
-    let frames = h.guest_frames();
-    assert_eq!(frames.len(), 1, "{frames:?}");
-    assert_eq!((frames[0].0.as_str(), frames[0].1), ("stdin_data", 11));
-    assert_eq!(Fields::of(&frames[0].2).get("eof"), Some(&Value::Bool(true)));
+    assert!(h.guest_frames().is_empty());
+    // the stdin end is retried, not dropped, when the channel is full
+    h.s.handle_event(crate::session::Event::GuestWritable);
+    h.s.after_event();
+    let frames = frame_summary(&h.guest_frames());
+    assert!(frames.contains(&"eof 11 true".to_string()), "{frames:?}");
+    assert!(
+        frames.iter().all(|f| !f.starts_with("signal") && !f.starts_with("eof 12")),
+        "{frames:?}"
+    );
 }
 
 #[test]

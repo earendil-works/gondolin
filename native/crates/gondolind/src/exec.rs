@@ -70,6 +70,12 @@ pub(crate) struct ExecState {
     pub queued_pty_resize: OrderedMap<u32, (u32, u32)>,
     /// signals not yet sent because the guest channel was full
     pub queued_signals: OrderedMap<u32, u32>,
+    /// started execs whose client went away (being hung up), with the token
+    /// of their kill timer
+    pub orphans: OrderedMap<u32, u64>,
+    pub next_orphan_token: u64,
+    /// hung-up execs whose stdin end is not sent yet
+    pub orphan_eofs: OrderedSet<u32>,
     /// output credit not yet forwarded (stdout, stderr) in `bytes`
     pub pending_windows: OrderedMap<u32, (u64, u64)>,
     pub window_flush_scheduled: bool,
@@ -98,8 +104,17 @@ impl ExecState {
         self.queued_signals.shift_remove(&id);
     }
 
+    /// The guest reported the end of started exec `id`.
+    pub(crate) fn ended(&mut self, id: u32) {
+        self.started_execs.shift_remove(&id);
+        self.orphans.shift_remove(&id);
+        self.orphan_eofs.shift_remove(&id);
+    }
+
     /// `failInflight` part: forget everything.
     pub(crate) fn clear_all(&mut self) {
+        self.orphans.clear();
+        self.orphan_eofs.clear();
         self.inflight.clear();
         self.pending_admissions.clear();
         self.started_execs.clear();
@@ -121,8 +136,16 @@ impl ExecState {
     }
 }
 
-/// Linux `SIGKILL`: what a command gets when its client goes away
+/// Linux `SIGHUP`: what a command gets first when its client goes away
+const HANGUP_SIGNAL: u32 = 1;
+/// Linux `SIGKILL`: what a hung-up command gets when it has not ended after
+/// [`ORPHAN_KILL_GRACE`]
 const KILL_SIGNAL: u32 = 9;
+/// Time a hung-up command gets to end before SIGKILL
+pub(crate) const ORPHAN_KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Output credit a hung-up command gets per stream at once, in `bytes`
+/// (more as its output is dropped)
+const ORPHAN_DRAIN_BYTES: u64 = 1024 * 1024;
 
 fn clamp_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
@@ -139,9 +162,12 @@ fn optional_window(f: &Fields<'_>, key: &str) -> Result<Option<u32>, ()> {
 impl Session {
     /// `disconnectClient`: forget the client's execs and queued exec starts.
     /// A started command loses its only reader and writer with the client, so
-    /// it is killed with the processes it started (SIGKILL to its process
-    /// group, like aborting `vm.exec`); its id stays reserved until the guest
-    /// reports its end.
+    /// it is hung up like a command whose terminal went away: its stdin is
+    /// closed and its process group gets SIGHUP at once (a shell or a server
+    /// like pi-env ends what it started), then SIGKILL after
+    /// [`ORPHAN_KILL_GRACE`] if the guest has not reported its end. Its output
+    /// is drained (credit granted) so it can finish, and its id stays
+    /// reserved until the guest reports its end.
     pub(crate) fn disconnect_client(&mut self, client: ClientId) {
         self.clients.shift_remove(&client);
         let owned: Vec<u32> =
@@ -155,20 +181,64 @@ impl Session {
                 continue;
             }
             if self.debug_enabled("exec") {
-                self.emit_debug("exec", format!("exec id={id} lost its client: killing it"));
+                self.emit_debug("exec", format!("exec id={id} lost its client: hanging it up"));
             }
+            self.x.next_orphan_token += 1;
+            let token = self.x.next_orphan_token;
+            self.x.orphans.insert(id, token);
+            if stdin {
+                self.x.orphan_eofs.insert(id);
+            }
+            // nobody reads its output any more: let it drain
+            self.x.pending_windows.insert(id, (ORPHAN_DRAIN_BYTES, ORPHAN_DRAIN_BYTES));
             if can_signal {
-                self.x.queued_signals.insert(id, KILL_SIGNAL);
-                if !self.flush_signal_for(id) {
-                    self.x.io_flush_scheduled = true;
-                }
-            } else if stdin {
-                // older guests cannot signal: end the input at least (a
-                // command serving its stdin ends with it); best effort
-                let _ = self.guest_send("stdin_data", id, StdinData { data: &[], eof: true });
+                self.x.queued_signals.insert(id, HANGUP_SIGNAL);
+                self.schedule_orphan_kill(id, token);
             }
+            self.x.io_flush_scheduled = true;
+            self.x.window_flush_scheduled = true;
         }
         self.x.exec_queue.retain(|e| e.client != client);
+    }
+
+    /// Fires [`Self::orphan_kill`] for `id` after [`ORPHAN_KILL_GRACE`].
+    fn schedule_orphan_kill(&self, id: u32, token: u64) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let events = self.events.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(ORPHAN_KILL_GRACE).await;
+            let _ = events
+                .send(crate::session::Event::Timer(crate::session::Timer::OrphanKill(id, token)));
+        });
+    }
+
+    /// The grace of a hung-up command ran out: SIGKILL to its process group
+    /// unless it ended (or its id now belongs to another orphan).
+    pub(crate) fn orphan_kill(&mut self, id: u32, token: u64) {
+        if self.x.orphans.get(&id) != Some(&token) || !self.x.started_execs.contains(&id) {
+            return;
+        }
+        if self.debug_enabled("exec") {
+            self.emit_debug("exec", format!("exec id={id} ignored its hang-up: killing it"));
+        }
+        self.x.queued_signals.insert(id, KILL_SIGNAL);
+        if !self.flush_signal_for(id) {
+            self.x.io_flush_scheduled = true;
+        }
+    }
+
+    fn flush_orphan_eofs(&mut self) {
+        let ids: Vec<u32> = self.x.orphan_eofs.iter().copied().collect();
+        for id in ids {
+            if !self.x.started_execs.contains(&id) {
+                self.x.orphan_eofs.shift_remove(&id);
+                continue;
+            }
+            if !self.guest_send("stdin_data", id, StdinData { data: &[], eof: true }) {
+                return;
+            }
+            self.x.orphan_eofs.shift_remove(&id);
+        }
     }
 
     pub(crate) fn handle_exec(&mut self, client: ClientId, f: &Fields<'_>) {
@@ -606,6 +676,8 @@ impl Session {
             self.flush_windows();
         }
         if std::mem::take(&mut self.x.io_flush_scheduled) {
+            // a hung-up command's stdin ends before its SIGHUP
+            self.flush_orphan_eofs();
             self.flush_signals();
             self.flush_pty_resizes();
             self.flush_stdin();
@@ -724,7 +796,7 @@ impl Session {
         let Some(&(out, err)) = self.x.pending_windows.get(&id) else {
             return true;
         };
-        if !self.x.inflight.contains_key(&id) {
+        if !self.x.inflight.contains_key(&id) && !self.x.orphans.contains_key(&id) {
             self.x.pending_windows.shift_remove(&id);
             return true;
         }
@@ -759,10 +831,23 @@ impl Session {
     /// back to back (sandboxd sends at most 8 KiB per frame); the batch is
     /// sent at the end of the event round or before anything else is sent.
     pub(crate) fn guest_exec_output(&mut self, id: u32, p: &Fields<'_>) {
-        let Some(&client) = self.x.inflight.get(&id) else { return };
         let Some(data) = p.bytes("data") else { return };
         let stream =
             if p.text("stream") == Some("stdout") { Stream::Stdout } else { Stream::Stderr };
+        let Some(&client) = self.x.inflight.get(&id) else {
+            if self.x.orphans.contains_key(&id) {
+                // dropped: hand the credit back so a hung-up command can
+                // drain its pipes and end
+                let n = data.len() as u64;
+                let entry = self.x.pending_windows.entry_or_insert_with(id, || (0, 0));
+                match stream {
+                    Stream::Stdout => entry.0 = (entry.0 + n).min(u64::from(u32::MAX)),
+                    Stream::Stderr => entry.1 = (entry.1 + n).min(u64::from(u32::MAX)),
+                }
+                self.x.window_flush_scheduled = true;
+            }
+            return;
+        };
         if let Some(pending) = &mut self.x.pending_output
             && pending.client == client
             && pending.id == id
@@ -812,7 +897,7 @@ impl Session {
             self.ctl.send(px::EXEC_RESPONSE, 0, &resp);
         }
         self.x.forget(id);
-        self.x.started_execs.shift_remove(&id);
+        self.x.ended(id);
         self.schedule_idle_pause();
     }
 
@@ -844,13 +929,13 @@ impl Session {
         if let Some(client) = client {
             self.client_error(client, Some(id), code, message);
             self.x.forget(id);
-            self.x.started_execs.shift_remove(&id);
+            self.x.ended(id);
         } else if self.f.ops.contains_key(&id) {
             self.reject_file_op(id, code, &format!("{code}: {message}"));
         } else if self.x.started_execs.contains(&id) {
             // orphaned exec (client disconnected)
             self.x.forget(id);
-            self.x.started_execs.shift_remove(&id);
+            self.x.ended(id);
         } else if id == 0
             && let Some(active) = self.f.active
         {

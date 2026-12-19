@@ -90,6 +90,8 @@ pub enum Timer {
     TimeSync(u32),
     /// the guest of this VMM generation must have spoken by now
     GuestDeadline(u64),
+    /// a hung-up exec's grace ran out: (exec id, orphan token)
+    OrphanKill(u32, u64),
 }
 
 /// Events of the control channel (sandboxd).
@@ -489,6 +491,7 @@ impl Session {
                 }
                 Timer::TimeSync(id) => self.time_sync_timeout(id),
                 Timer::GuestDeadline(generation) => self.guest_deadline(generation),
+                Timer::OrphanKill(id, token) => self.orphan_kill(id, token),
             },
             Event::Qmp(done) => self.qmp_done(done),
             Event::Activity { source, active } => self.external_activity(source, active),
