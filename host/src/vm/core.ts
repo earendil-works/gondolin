@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { Duplex, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1291,7 +1291,7 @@ fi
     }
   }
 
-  private ensureVmmAvailable() {
+  private async ensureVmmAvailable() {
     if (this.vmmChecked) return;
 
     const server = this.server;
@@ -1308,7 +1308,7 @@ fi
     // only the selected backend's binary is needed (QEMU only for vmm=qemu)
     const vmmPath = server.getVmmPath();
     try {
-      execFileSync(vmmPath, ["--version"], { stdio: "ignore" });
+      await checkVmmVersion(vmmPath, VMM_VERSION_TIMEOUT_MS);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT" && server.getVmmBackend() === "qemu") {
@@ -1368,7 +1368,7 @@ fi
     await this.withStartTimeout(
       async () => {
         this.ensureStartupGeneration(startupGeneration);
-        this.ensureVmmAvailable();
+        await this.ensureVmmAvailable();
 
         if (this.server) {
           await this.server.start();
@@ -1772,14 +1772,23 @@ fi
 
     this.connectPromise = (async () => {
       await server.start();
-      this.connection = server.connect(
+      const connection: SandboxConnection = server.connect(
         (data, isBinary) => {
+          // a retired connection's late messages are not this VM's
+          if (this.connection !== null && this.connection !== connection) {
+            return;
+          }
           this.handleMessage(data, isBinary);
         },
         () => {
+          // a retired connection closing late must not end its successor
+          if (this.connection !== null && this.connection !== connection) {
+            return;
+          }
           this.handleDisconnect(new Error("sandbox connection closed"));
         },
       );
+      this.connection = connection;
     })().finally(() => {
       this.connectPromise = null;
     });
@@ -2111,6 +2120,14 @@ fi
         this.stateWaiters = [];
       }
       this.rejectAll(error);
+      if (message.code === "sandbox_start_failed") {
+        // the daemon closes this client right after a failed start: retire
+        // it now, so a retry opens a new one instead of reusing it until
+        // its close arrives
+        const connection = this.connection;
+        this.connection = null;
+        connection?.close();
+      }
       return;
     }
     const session = this.sessions.get(message.id);
@@ -2342,6 +2359,59 @@ fi
 }
 
 registerVmCreate((options) => VM.create(options));
+
+/** Time a local VMM binary gets to answer `--version` in `ms` (as gondolind) */
+const VMM_VERSION_TIMEOUT_MS = 10_000;
+
+/**
+ * Runs `vmmPath --version` without blocking the event loop, in a process
+ * group of its own that is killed when it does not exit within `timeoutMs`
+ * (only then: once it is reaped its group's number may name another group).
+ * @internal
+ */
+export function checkVmmVersion(
+  vmmPath: string,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(vmmPath, ["--version"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    const timer = setTimeout(() => {
+      // not reaped yet (Node sets these when it reaps the child)
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, "SIGKILL");
+        } catch {
+          // gone meanwhile
+        }
+      }
+      reject(
+        new Error(
+          `${vmmPath} --version did not answer within ${timeoutMs / 1000}s`,
+        ),
+      );
+    }, timeoutMs);
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      const error = new Error(
+        `Command failed: ${vmmPath} --version (${signal ? `signal ${signal}` : `status ${code}`})`,
+      ) as Error & { status?: number | null; signal?: string | null };
+      error.status = code;
+      error.signal = signal;
+      reject(error);
+    });
+  });
+}
 
 /**
  * The controller's own root disk (`sandbox.rootDisk*`): attached as is, the

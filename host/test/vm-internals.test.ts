@@ -1011,11 +1011,17 @@ test("vm internals: a VM with autoRestart that stopped after its boot is booted 
   try {
     const sent: any[] = [];
     let onMessage: ((data: any, isBinary: boolean) => void) | null = null;
+    let closed = 0;
     (vm as any).server = {
       start: async () => {},
       connect: (m: any) => {
         onMessage = m;
-        return { send: (msg: any) => sent.push(msg), close: () => {} };
+        return {
+          send: (msg: any) => sent.push(msg),
+          close: () => {
+            closed += 1;
+          },
+        };
       },
     };
     await (vm as any).ensureConnection();
@@ -1051,9 +1057,16 @@ test("vm internals: a VM with autoRestart that stopped after its boot is booted 
       running,
       /sandbox_start_failed: cannot start the sandbox/,
     );
+    // the failed start's client is retired (the daemon may close it), so
+    // the next start opens a new one
+    assert.equal(closed, 1);
+    assert.equal((vm as any).connection, null);
+    await (vm as any).ensureConnection();
 
-    // once the cause is gone, the next use starts it
+    // once the cause is gone, the next use starts it (the new client
+    // hears the state first)
     running = (vm as any).ensureRunning();
+    status("stopped");
     await tick();
     assert.equal(boots(), 3);
     status("running");
