@@ -180,9 +180,14 @@ pub async fn gc() -> usize {
             && !names.contains(&format!("{id}.json"))
         {
             // a socket without metadata: a session still publishing it
-            // listens already; only a dead socket goes
+            // listens already (or is about to: bound, not yet listening, so
+            // a young one stays); only an old dead socket goes
             let sock = dir.join(name);
-            if !socket_alive(&sock.display().to_string()).await
+            let young = std::fs::symlink_metadata(&sock)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().map_or(true, |age| age < REGISTRY_GRACE));
+            if !young
+                && !socket_alive(&sock.display().to_string()).await
                 && !dir.join(format!("{id}.json")).exists()
             {
                 let _ = std::fs::remove_file(&sock);

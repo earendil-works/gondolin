@@ -1,8 +1,9 @@
 /**
  * The session registry's cleanup (`gondolin list`, every session start, in
  * both CLIs) never removes a session that is being set up: its socket
- * listens before its metadata is published, and metadata that is not
- * readable yet may be mid-write by an older owner. Only what is dead goes.
+ * listens before its metadata is published (and is bound a moment before it
+ * listens), and metadata that is not readable yet may be mid-write by an
+ * older owner. Only what is dead goes.
  */
 
 import assert from "node:assert/strict";
@@ -55,9 +56,13 @@ for (const [name, cli] of clis()) {
     // metadata an older owner is still writing
     const writing = "0d2a6e7b-0000-4000-8000-000000000002";
     fs.writeFileSync(path.join(dir, `${writing}.json`), '{"id": "0d2a6e7b');
-    // a dead socket and a session of a dead owner
+    // a socket bound a moment ago, not listening yet (a session starting)
+    const bound = "0d2a6e7b-0000-4000-8000-000000000005";
+    fs.writeFileSync(path.join(dir, `${bound}.sock`), "");
+    // an old dead socket and a session of a dead owner
     const deadSocket = "0d2a6e7b-0000-4000-8000-000000000003";
     fs.writeFileSync(path.join(dir, `${deadSocket}.sock`), "");
+    fs.utimesSync(path.join(dir, `${deadSocket}.sock`), 1000, 1000);
     const dead = "0d2a6e7b-0000-4000-8000-000000000004";
     fs.writeFileSync(
       path.join(dir, `${dead}.json`),
@@ -70,6 +75,9 @@ for (const [name, cli] of clis()) {
     );
     assert.equal(await list(cli, dir), 0);
     const left = fs.readdirSync(dir).sort();
-    assert.deepEqual(left, [`${starting}.sock`, `${writing}.json`].sort());
+    assert.deepEqual(
+      left,
+      [`${starting}.sock`, `${writing}.json`, `${bound}.sock`].sort(),
+    );
   });
 }

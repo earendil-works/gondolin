@@ -263,7 +263,16 @@ export async function gcSessions(): Promise<number> {
       const id = file.replace(/\.sock$/, "");
       if (files.includes(`${id}.json`)) continue;
       const sock = path.join(dir, file);
+      // bound but not yet listening (a session starting): a young socket
+      // stays, only an old dead one goes
+      let young = false;
+      try {
+        young = Date.now() - fs.lstatSync(sock).mtimeMs < REGISTRY_GRACE_MS;
+      } catch {
+        continue;
+      }
       if (
+        !young &&
         !(await isSocketAlive(sock)) &&
         !fs.existsSync(path.join(dir, `${id}.json`))
       ) {
