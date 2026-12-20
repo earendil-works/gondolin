@@ -277,7 +277,7 @@ export class VM {
   private readonly fuseBinds: string[];
   private readonly shortcutBindMounts: string[];
   private bootSent = false;
-  /** `boot` was sent once (a stopped VM then needs an explicit restart without autoRestart, whatever connection it has) */
+  /** the VM ran once (`running` after a `boot`): stopped, it then needs an explicit restart without autoRestart, whatever connection it has */
   private bootedOnce = false;
   private vfsReadyPromise: Promise<void> | null = null;
   private rootfsGuestResizePending = false;
@@ -1829,7 +1829,6 @@ fi
   private ensureBoot() {
     if (this.bootSent) return;
     this.bootSent = true;
-    this.bootedOnce = true;
     this.state = "unknown";
     this.initStatusPromise();
     this.sendJson({
@@ -1842,7 +1841,7 @@ fi
   private async ensureRunning(explicit = false) {
     const state = await this.waitForStatus();
     if (state === "stopped" && !this.autoStart && !this.startRequested) {
-      throw new Error("sandbox is stopped");
+      throw new Error("sandbox is stopped; call vm.start()");
     }
 
     // A VM that already booted once and has since stopped:
@@ -1853,7 +1852,7 @@ fi
     //   start timeout.
     if (state === "stopped" && (this.bootSent || this.bootedOnce)) {
       if (!explicit && !this.autoRestart) {
-        throw new Error("sandbox is stopped");
+        throw new Error("sandbox is stopped; call vm.start()");
       }
       this.bootSent = false;
     }
@@ -2069,6 +2068,9 @@ fi
     }
 
     if (message.type === "status") {
+      // it ran: once stopped, only an explicit start (or autoRestart) boots
+      // it again
+      if (message.state === "running" && this.bootSent) this.bootedOnce = true;
       this.updateState(message.state);
       return;
     }

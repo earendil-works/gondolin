@@ -1171,6 +1171,53 @@ test("vm internals: a failed explicit restart does not let an implicit exec rebo
   }
 });
 
+test("vm internals: a VM whose first start failed is started again by an implicit exec", async () => {
+  const { vm, cleanup } = makeVm({ autoStart: true, vfs: null });
+  try {
+    const sent: any[] = [];
+    let onMessage: ((data: any, isBinary: boolean) => void) | null = null;
+    (vm as any).server = {
+      start: async () => {},
+      connect: (m: any) => {
+        onMessage = m;
+        return { send: (msg: any) => sent.push(msg), close: () => {} };
+      },
+    };
+    await (vm as any).ensureConnection();
+    const status = (state: string) =>
+      onMessage!(JSON.stringify({ type: "status", state }), false);
+    const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const boots = () => sent.filter((m) => m.type === "boot").length;
+
+    // the first start fails before the VM ever ran
+    const first = (vm as any).ensureRunning();
+    status("stopped");
+    await tick();
+    assert.equal(boots(), 1);
+    status("starting");
+    status("stopped");
+    onMessage!(
+      JSON.stringify({
+        type: "error",
+        code: "sandbox_start_failed",
+        message: "cannot start the sandbox: the runner's probe failed",
+      }),
+      false,
+    );
+    await assert.rejects(first, /sandbox_start_failed/);
+    // a new client: an implicit exec tries again (it never ran)
+    await (vm as any).ensureConnection();
+    const again = (vm as any).ensureRunning(false);
+    status("stopped");
+    await tick();
+    assert.equal(boots(), 2, "boots again");
+    status("running");
+    await again;
+  } finally {
+    cleanup();
+  }
+});
+
 test("vm internals: ensureRunning throws when stopped and autoStart disabled", async () => {
   const { vm, cleanup } = makeVm({ autoStart: false, vfs: null });
   try {
