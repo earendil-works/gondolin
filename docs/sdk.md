@@ -151,7 +151,7 @@ daemon. By default it starts the local `gondolind` binary; see
 | `vm.setIngressRoutes(routes)` | Replace the ingress routes |
 | `vm.checkpoint(path)` | Stop the VM and write a disk checkpoint to the absolute `path`; returns a `VmCheckpoint` ([Persistence and Snapshots](./snapshots.md)) |
 | `vm.getHostPid()` | Host PID of the QEMU / krun runner process, or `null` ([Running Commands](./exec.md#host-process-id)) |
-| `vm.onStop(listener)` | Call `listener({ reason, checkpoint })` whenever the VM stops or its daemon connection ends (also for remote daemons); `checkpoint` is the checkpoint the stop is part of (settles when it is written or failed), else `null`. Returns a function that removes the listener |
+| `vm.onStop(listener)` | Call `listener({ reason, code, signal, checkpoint })` once for each stop `close()` did not cause: the guest powered off, the VMM exited or was killed, a checkpoint stopped it, or its daemon (also a remote one) went away while it ran. `reason` reads like `VM exited with signal SIGKILL`; `code` and `signal` are the VMM's exit status and signal name, or `null`; `checkpoint` is the checkpoint the stop is part of (settles once it is written or failed and a snapshot request from the session socket was answered), else `null`. Subscribe before `start()` to see a stop during the start. Returns a function that removes the listener |
 | `vm.setDebugLog(callback)` | Replace the debug log sink (`null` disables); only has an effect when debugging was enabled at creation ([Debugging](./debug.md)) |
 
 Option types: `ShellOptions` (`command`, `env`, `cwd`, `signal`, `attach`),

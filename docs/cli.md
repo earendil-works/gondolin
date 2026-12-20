@@ -458,15 +458,24 @@ Stopping and exit status:
   whole process group: the VMM and the daemon run in process groups of their
   own, so only `serve` gets it): the guest flushes its filesystems (`sync`),
   then the VM is closed, so what the guest wrote reaches a persistent root
-  disk. Exit status 0, or 1 when the flush failed or timed out (10 s).
+  disk. Exit status 0, or 1 when the flush failed or timed out (10 s). A
+  closed stderr (whoever read `serve`'s messages went away) changes nothing.
 - `SIGHUP` (a terminal or parent going away) is ignored.
-- The VM stopping by itself: status 1.
-- `gondolin snapshot` of the session: `serve` waits for the checkpoint and
-  exits 0 once it is written (1 if it failed). A persistent qcow2 `rootDisk`
+- The VM stopping by itself (also before the ready line): status 1, with the
+  reason (`VM exited with signal SIGKILL`).
+- `gondolin snapshot` of the session flushes the guest's filesystems (the
+  snapshot fails, and nothing changes, when that fails), then stops the VM
+  and writes the checkpoint. `serve` exits 0 once it is written and the
+  snapshot's client has the answer, 1 when it failed after the VM stopped
+  (also after a signal meanwhile: the export is not cut short). A snapshot
+  refused before the VM stopped (a raw or read-only disk, `rootfs.mode
+  memory` on QEMU) leaves `serve` running. A persistent qcow2 `rootDisk`
   moves into the checkpoint, as with any VM on its own disk
-  ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); if
-  the export fails midway the disk is left next to the checkpoint path and
-  the error says where.
+  ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); when
+  the export fails, or its answer is lost, after the disk moved, the disk is
+  left next to the checkpoint path and the error says where. A checkpoint
+  already at the path is replaced only by a complete one, and `gondolin
+  snapshot` never takes it for the answer.
 - The ready line is the handoff: if it cannot be written (whoever started
   `serve` went away), `serve` stops with status 1 and removes its state file.
 
@@ -474,13 +483,17 @@ Options:
 
 - `--detach` starts `serve` in a new session (its own process group, no
   controlling terminal, reparented to init) and returns once the VM runs,
-  printing the same line. The configuration is checked before; when the
-  detached `serve` fails to start, its messages are printed and the status is
-  non-zero. `--log FILE` keeps its messages after it started (they are
-  discarded otherwise).
+  printing the same line. The detached `serve` stays only once that line was
+  printed; when it cannot be (nobody reads it), `serve` stops and the status
+  is non-zero. The configuration is checked before; when the detached
+  `serve` fails to start, its messages are printed and the status is
+  non-zero. Until it is ready its messages go to `--log FILE`, or to a
+  private temporary file (created exclusively, mode `0600`, removed at once);
+  after that they go to `--log FILE` or are discarded.
 - `--state-file FILE` holds the ready line while the VM runs (written
   atomically) and is removed when `serve` stops, unless another process
-  replaced it meanwhile
+  replaced it meanwhile (two `serve`s sharing one state file may still race;
+  give each its own)
 - `--print-configure` prints the session configuration instead (as `exec`
   does); both CLIs produce the same one, and refuse the same configurations
   with the same messages
@@ -488,8 +501,11 @@ Options:
 A writable `rootDisk` is used by one VM at a time: a second `serve` (or any
 VM) on the same disk fails with `root disk … is in use by another VM`; VMs
 attaching it read-only can share it, but not with a writer. The lock is a
-file in `~/.cache/gondolin/locks` held while the VM runs, named after the
-disk's device and inode.
+file next to the disk (`.gondolin-disk-<device>-<inode>.lock` in the
+directory of its real path), held while the VM runs and removed by the last
+holder, so it holds for every process on the machine whatever its cache
+directory. A disk in a directory where that file cannot be created, or on a
+filesystem without `flock`, is not locked.
 
 Configuration (every key is optional; unknown keys are refused):
 
@@ -513,6 +529,7 @@ Configuration (every key is optional; unknown keys are refused):
     }
   },
   "env": { "CI": "1" },
+  "tmpfs": { "/tmp": {} },
   "label": "box=a"
 }
 ```
@@ -523,14 +540,15 @@ Configuration (every key is optional; unknown keys are refused):
 | `vmm` | `qemu`, `krun` or `firecracker` (default: krun when usable, else qemu) |
 | `cpus`, `memory` | vCPUs (1–255, default 2) and memory (a size such as `512M` or `2G`; default `1G`) |
 | `rootfs.mode` | `cow`, `readonly` or `memory` ([Root Disk Modes](./snapshots.md#root-disk-modes)); default: the image's mode (`cow` unless the image says otherwise) |
-| `rootfs.size` | as `--rootfs-size`; never grows the image's own rootfs (refused) |
-| `rootDisk` | a persistent root disk attached as is (`sandbox.rootDiskPath`; [Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); `format` is `raw` or `qcow2` and defaults to the file extension (`.qcow2`: qcow2, anything else raw) |
+| `rootfs.size` | minimum root disk size: digits and an optional `K`, `M`, `G` or `T` (`4G`); never grows the image's own rootfs (refused) |
+| `rootDisk` | a persistent root disk attached as is (`sandbox.rootDiskPath`; [Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); `format` is `raw` or `qcow2` and defaults to the file extension (`.qcow2` or `.qcow`: qcow2, anything else raw) |
 | `mounts`, `memoryMounts` | as `--mount-hostfs` and `--mount-memfs` |
 | `network.enabled` | `false`: no network device at all (`sandbox.netEnabled: false`). On krun this needs a runner and daemon from this version, which turn libkrun's TSI off; older ones are refused. The other `network` keys are refused with it |
 | `network.allowedHosts` | only these hosts get HTTP(S); an empty list allows none; absent: every host |
 | `network.secrets` | per secret: `hosts` and exactly one of `value`, `fromEnv` (a variable of `serve`'s environment) and `fromFile` |
 | `network.secretMarkerEnv`, `dns`, `dnsTrustedServers`, `disableWebSockets` | as `--secret-marker-env`, `--dns` (`synthetic`, `trusted` or `open`), `--dns-trusted-server` (IPv4 addresses) and `--disable-websockets` |
 | `env` | default environment of every command, also those run through the session socket (`["KEY=VALUE"]` or an object) |
+| `tmpfs` | the guest's tmpfs mounts, replacing the image's set (`VMOptions.tmpfs`; [Guest tmpfs Mounts](./vfs.md#guest-tmpfs-mounts)): `{ "/path": { "size": "512m", "mode": "1777" } }`; `{}`: none. Without it `/root`, `/tmp`, `/var/tmp`, `/var/cache` and `/var/log` are tmpfs, so what is written there is not on the root disk and is gone at the next start |
 | `label` | the label `gondolin list` shows (default: the command line) |
 
 A supervisor starts a box with `gondolin serve --detach --state-file

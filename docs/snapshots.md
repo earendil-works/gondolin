@@ -314,12 +314,23 @@ not delete it unless asked, so writes persist across runs. These options are
 not supported with remote daemons.
 
 One VM at a time writes a disk: while a VM runs on its own writable disk, a
-second VM on the same file (or a link to it) fails to start with `root disk …
-is in use by another VM`. VMs that attach it read-only share it, but not with
-a writer. The daemon holds an advisory lock file in `~/.cache/gondolin/locks`
-for this (named after the disk's device and inode; the disk itself is not
-touched), so the check covers the SDK and both CLIs on one machine, not
-other machines sharing the file.
+second VM on the same file (or a symlink to it, or a hard link in the same
+directory) fails to start with `root disk … is in use by another VM`. VMs
+that attach it read-only share it, but not with a writer. The daemon holds an
+advisory lock (`flock`) on a file next to the disk for this
+(`.gondolin-disk-<device>-<inode>.lock` in the directory of the disk's real
+path; the last holder removes it), so the check covers the SDK and both CLIs
+of every user on the machine whatever their cache directory, not other
+machines sharing the file. Not the disk itself: on macOS `flock` and QEMU's
+own image locks exclude each other. A disk in a directory where the lock file
+cannot be created, or on a filesystem without `flock`, is not locked.
+
+A checkpoint of a VM on its own disk moves the disk (not a copy) into the
+checkpoint. The guest's filesystems are flushed first (independent of the
+VM's `env`); when that fails the checkpoint fails and nothing changes. When
+the export fails after the disk moved, or its answer is lost, the error says
+where the disk was left (next to the checkpoint path); an existing checkpoint
+at the path is replaced only by a complete one.
 
 The disk and every file in its backing chain must exist and be regular
 files when the VM starts. The exception is a block device attached raw
