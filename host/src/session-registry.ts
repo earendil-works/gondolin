@@ -246,6 +246,23 @@ export async function gcSessions(): Promise<number> {
   return staleIds.size;
 }
 
+/** the session with exactly this id, without looking at any other */
+export async function getSession(id: string): Promise<SessionEntry | null> {
+  try {
+    const info = JSON.parse(
+      fs.readFileSync(metadataPath(id), "utf8"),
+    ) as SessionInfo;
+    if (info.id !== id || !Number.isInteger(info.pid) || !info.socketPath) {
+      return null;
+    }
+    const alive =
+      isPidAlive(info.pid) && (await isSocketAlive(info.socketPath));
+    return { ...info, alive };
+  } catch {
+    return null;
+  }
+}
+
 /** find a session by exact or prefix id */
 export async function findSession(query: string): Promise<SessionEntry | null> {
   const sessions = await listSessions();
@@ -325,6 +342,7 @@ function sendError(
   message: string,
   id?: number,
   final?: boolean,
+  onFlushed?: () => void,
 ): boolean {
   const payload: ErrorMessage = {
     type: "error",
@@ -333,7 +351,7 @@ function sendError(
     id,
   };
   if (id !== undefined && final !== undefined) payload.final = final;
-  return sendJson(socket, payload);
+  return sendJson(socket, payload, onFlushed);
 }
 
 type SessionSnapshotResult = {
@@ -376,6 +394,8 @@ type SessionIpcServerHandlers = {
   /** create a VM checkpoint for a running session */
   onSnapshot?: (
     message: SnapshotCommandMessage,
+    /** settles once the response or error was written to the client (or it is gone) */
+    answered: Promise<void>,
   ) => Promise<SessionSnapshotResult>;
   /** the session's default environment, merged in front of each command's own (as `vm.exec()` does) */
   defaultEnv?: EnvInput;
@@ -733,8 +753,12 @@ export class SessionIpcServer {
       }
 
       snapshotIds.add(message.id);
+      let markAnswered!: () => void;
+      const answered = new Promise<void>((resolve) => {
+        markAnswered = resolve;
+      });
       void this.handlers
-        .onSnapshot(message)
+        .onSnapshot(message, answered)
         .finally(() => snapshotIds.delete(message.id))
         .then((result) => {
           const response: SnapshotResponseMessage = {
@@ -745,23 +769,33 @@ export class SessionIpcServer {
           };
 
           const onResponseQueued = result.onResponseQueued;
-          const sent = sendJson(socket, response, () => {
+          let done = false;
+          const afterResponse = () => {
+            if (done) return;
+            done = true;
+            markAnswered();
             if (!onResponseQueued) return;
             void Promise.resolve(onResponseQueued()).catch(() => {
               // ignore post-response cleanup errors
             });
-          });
-
-          if (!sent && onResponseQueued) {
-            // If client socket is already gone, still run cleanup.
-            void Promise.resolve(onResponseQueued()).catch(() => {
-              // ignore post-response cleanup errors
-            });
-          }
+          };
+          // also when the client socket is already gone
+          if (!sendJson(socket, response, afterResponse)) afterResponse();
         })
         .catch((err) => {
           const detail = errorMessage(err);
-          sendError(socket, "snapshot_failed", detail, message.id, true);
+          if (
+            !sendError(
+              socket,
+              "snapshot_failed",
+              detail,
+              message.id,
+              true,
+              markAnswered,
+            )
+          ) {
+            markAnswered();
+          }
         });
     };
 

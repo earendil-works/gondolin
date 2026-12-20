@@ -221,9 +221,13 @@ export type VMState = SandboxState | "unknown";
 
 /** A stop of a VM ({@link VM.onStop}) */
 export type VmStopEvent = {
-  /** why, for messages */
+  /** why, for messages (`VM exited with signal SIGKILL`, the daemon's error) */
   reason: string;
-  /** the checkpoint this stop is part of (settles when it is written or failed), or null */
+  /** the VMM's exit status, if it exited with one */
+  code: number | null;
+  /** the signal that ended the VMM (`SIGKILL`), if one did */
+  signal: string | null;
+  /** the checkpoint this stop is part of (settles once it is written or failed and a session-socket request for it was answered), or null */
   checkpoint: Promise<unknown> | null;
 };
 
@@ -259,6 +263,8 @@ export class VM {
   private checkpointed = false;
   /** the checkpoint being written (`close()` waits for it) */
   private checkpointInFlight: Promise<unknown> | null = null;
+  /** {@link checkpointInFlight}, settling once its session-socket request was answered too (stop events carry it) */
+  private checkpointAnswered: Promise<unknown> | null = null;
   /** whether `close()` was called; a closed vm must not be restarted */
   private closed = false;
   private readonly baseOptionsForClone: VMOptions;
@@ -673,6 +679,9 @@ export class VM {
       };
       this.server.on("debug", this.debugListener);
     }
+    // the daemon reports every stop of a VMM (after its `stopped` status),
+    // and the server one for a daemon that went away while the VM ran
+    this.server?.on("exit", (exit: VmmExit) => this.emitStop(exit));
   }
 
   /**
@@ -1520,9 +1529,10 @@ fi
         {
           maxStdinBytes: this.resolvedSandboxOptions.maxStdinBytes,
           defaultEnv: this.defaultEnv,
-          onSnapshot: async (message) => {
+          onSnapshot: async (message, answered) => {
             const checkpoint = await this.checkpointInternal(message.path, {
               keepSessionIpc: true,
+              answered,
             });
 
             return {
@@ -2301,16 +2311,7 @@ fi
   }
 
   private updateState(state: SandboxState) {
-    const previous = this.state;
     this.state = state;
-    if (
-      state === "stopped" &&
-      previous !== "stopped" &&
-      previous !== "unknown"
-    ) {
-      this.emitStop("the VM stopped");
-    }
-
     if (this.statusResolve) {
       this.statusResolve(state);
       this.statusResolve = null;
@@ -2412,10 +2413,21 @@ fi
     }
   }
 
-  private emitStop(reason: string) {
+  private emitStop(exit: VmmExit) {
+    // a deliberate close() is no stop to report
+    if (this.closed) return;
+    const reason =
+      exit.error?.message ??
+      (exit.signal
+        ? `VM exited with signal ${exit.signal}`
+        : exit.code !== null
+          ? `VM exited with code ${exit.code}`
+          : "VM exited");
     const event: VmStopEvent = {
       reason,
-      checkpoint: this.checkpointInFlight,
+      code: exit.code,
+      signal: exit.signal,
+      checkpoint: this.checkpointAnswered,
     };
     for (const listener of this.stopListeners) {
       try {
@@ -2427,10 +2439,14 @@ fi
   }
 
   /**
-   * Calls `listener` whenever the VM stops or the connection to its daemon
-   * ends, also when the VM runs on a remote daemon. Stops that are part of
-   * a checkpoint carry it (`event.checkpoint` settles when the checkpoint is
-   * written or failed). Returns a function that removes the listener.
+   * Calls `listener` once for each stop of the VM that `close()` did not
+   * cause: the guest powered off, the VMM exited or was killed, a
+   * checkpoint stopped it, or its daemon (also a remote one) went away while
+   * it ran. Subscribe before `start()` to see a stop during the start. Stops
+   * that are part of a checkpoint carry it (`event.checkpoint` settles once
+   * the checkpoint is written or failed, and a snapshot request from the
+   * session socket was answered). Returns a function that removes the
+   * listener.
    */
   onStop(listener: (event: VmStopEvent) => void): () => void {
     this.stopListeners.add(listener);
@@ -2438,7 +2454,6 @@ fi
   }
 
   private handleDisconnect(error?: Error) {
-    this.emitStop(error?.message ?? "sandbox connection disconnected");
     this.connection = null;
     const disconnectError =
       error ?? new Error("sandbox connection disconnected");
@@ -2508,6 +2523,8 @@ fi
     options: {
       /** keep session attach IPC open until caller performs post-checkpoint cleanup */
       keepSessionIpc: boolean;
+      /** settles once the session-socket request for this checkpoint was answered */
+      answered?: Promise<void>;
     },
   ): Promise<VmCheckpoint> {
     if (this.checkpointInFlight) {
@@ -2515,10 +2532,33 @@ fi
     }
     const run = this.writeCheckpoint(checkpointPath, options);
     this.checkpointInFlight = run;
+    const answered = options.answered;
+    const reported = answered
+      ? run.then(
+          async (v) => {
+            await answered;
+            return v;
+          },
+          async (err: unknown) => {
+            await answered;
+            throw err;
+          },
+        )
+      : run;
+    // listeners may not look at it
+    reported.catch(() => undefined);
+    this.checkpointAnswered = reported;
     try {
       return await run;
     } finally {
       this.checkpointInFlight = null;
+      void reported
+        .catch(() => undefined)
+        .then(() => {
+          if (this.checkpointAnswered === reported) {
+            this.checkpointAnswered = null;
+          }
+        });
     }
   }
 
@@ -2568,26 +2608,38 @@ fi
       await this.startSingleflight.run(() => this.startInternal());
     }
 
-    // Best-effort flush of guest filesystem buffers so the checkpoint captures
-    // recent writes even though the VMM is stopped abruptly.
+    // flush the guest's buffers so the checkpoint has its recent writes
+    // (the VMM is stopped abruptly); a private command line, independent of
+    // the session's environment, and a failed flush fails the checkpoint
+    // before anything was stopped or moved
     if (server.getState() === "running") {
-      try {
-        await this.exec(["/bin/sh", "-c", "sync; sync"]);
-      } catch {
-        // ignore
-      }
+      await this.syncGuestForCheckpoint();
     }
     const resolvedCheckpointPath = path.resolve(checkpointPath);
     fs.mkdirSync(path.dirname(resolvedCheckpointPath), { recursive: true });
     // the daemon stops the VM, collapses a resumed checkpoint's chain onto
     // the rootfs and moves (local) or streams (remote) the disk here
-    const partial = `${resolvedCheckpointPath}.partial-${process.pid}`;
+    const partial = path.join(
+      path.dirname(resolvedCheckpointPath),
+      `.${path.basename(resolvedCheckpointPath)}.partial-${process.pid}`,
+    );
+    // a local daemon moves the controller's own disk (not a copy) into the
+    // export: a failed export, or one whose answer was lost, may have left
+    // its only copy at `partial`
+    const ownDisk = !this.remote && this.rootDisk.mode === undefined;
+    const keepOrRemove = (err: unknown): Error => {
+      const message = errorMessage(err);
+      if (ownDisk && fs.existsSync(partial)) {
+        return new Error(`${message} (the root disk was left at ${partial})`);
+      }
+      fs.rmSync(partial, { force: true });
+      return err instanceof Error ? err : new Error(message);
+    };
     let exported: { buildId: string | null };
     try {
       exported = await server.exportCheckpoint(partial);
     } catch (err) {
-      fs.rmSync(partial, { force: true });
-      throw err;
+      throw keepOrRemove(err);
     }
     // the disk is gone: never delete the checkpoint on close
     this.deleteOnClosePath = null;
@@ -2605,13 +2657,12 @@ fi
     }
     const guestAssetBuildId = localManifest?.buildId ?? exported.buildId;
     if (!guestAssetBuildId) {
-      fs.rmSync(partial, { force: true });
-      throw new Error(
-        "cannot checkpoint: the daemon's guest image has no manifest buildId",
+      throw keepOrRemove(
+        new Error(
+          "cannot checkpoint: the daemon's guest image has no manifest buildId",
+        ),
       );
     }
-    fs.rmSync(resolvedCheckpointPath, { force: true });
-    fs.renameSync(partial, resolvedCheckpointPath);
 
     const createdWithVmm = this.resolvedSandboxOptions.vmm;
     const hasKrunKernel = this.remote
@@ -2633,7 +2684,18 @@ fi
       createdWithVmm,
       compatibleVmm,
     };
-    VmCheckpoint.writeTrailer(resolvedCheckpointPath, data);
+    // the target is replaced only once the checkpoint is complete (it may
+    // be the checkpoint this VM was resumed from)
+    try {
+      VmCheckpoint.writeTrailer(partial, data);
+      fs.renameSync(partial, resolvedCheckpointPath);
+    } catch (err) {
+      throw keepOrRemove(
+        new Error(
+          `cannot write ${resolvedCheckpointPath}: ${errorMessage(err)}`,
+        ),
+      );
+    }
 
     // Mark this VM as consumed.
     this.checkpointed = true;
@@ -2642,6 +2704,35 @@ fi
       data,
       this.baseOptionsForClone,
     );
+  }
+
+  /** Flushes the guest's filesystems before a checkpoint's export (bounded) */
+  private async syncGuestForCheckpoint() {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        this.exec(["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"], {
+          env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("timed out")),
+            CHECKPOINT_SYNC_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `exited with ${result.exitCode}: ${String(result.stderr).trim()}`,
+        );
+      }
+    } catch (err) {
+      throw new Error(
+        `cannot checkpoint: the guest's sync failed (${errorMessage(err)})`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private sendJson(message: ClientMessage) {
@@ -2730,6 +2821,16 @@ const STDIN_REFUSALS = new Set([
   "stdin_backpressure",
   "stdin_chunk_too_large",
 ]);
+
+/** Time the guest gets to flush its filesystems before a checkpoint in `ms` */
+const CHECKPOINT_SYNC_TIMEOUT_MS = 10_000;
+
+/** A VMM's end as the native server reports it (`exit`) */
+type VmmExit = {
+  code: number | null;
+  signal: string | null;
+  error?: Error;
+};
 
 /**
  * The controller's own root disk (`sandbox.rootDisk*`): attached as is, the
