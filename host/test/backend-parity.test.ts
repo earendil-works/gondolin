@@ -333,7 +333,8 @@ for (const backend of backends) {
     timeout: timeoutMs,
   }, async (t) => {
     if (await skipIfBackendUnavailable(t, backend)) return;
-    // without a LAN address the canary is probed through a TEST-NET address
+    // without a LAN address only the vsock assertion is meaningful (a
+    // TEST-NET address never reaches the canary)
     const lan = hostLanAddress() ?? "203.0.113.1";
     const canary = await startCanaryServer(t);
 
@@ -354,6 +355,8 @@ for (const backend of backends) {
     const lines = result.stdout.trim().split("\n");
     assert.equal(lines[0]?.trim(), "lo", result.stdout);
     // virtio device id 0x0013: vsock, the device libkrun's TSI rides on
+    // (0x0002, the root disk, shows the listing worked)
+    assert.match(result.stdout, /0x0002/, result.stdout);
     assert.doesNotMatch(result.stdout, /0x0013/, result.stdout);
     assert.match(result.stdout, /canary 000/, result.stdout);
     assert.doesNotMatch(result.stdout, /exit 0/, result.stdout);
@@ -366,11 +369,9 @@ for (const backend of backends) {
     timeout: timeoutMs,
   }, async (t) => {
     if (await skipIfBackendUnavailable(t, backend)) return;
-    const lan = hostLanAddress();
-    if (!lan) {
-      t.skip("host has no non-loopback IPv4 address");
-      return;
-    }
+    // without a LAN address the policy still refuses a TEST-NET address,
+    // and the vsock assertion holds
+    const lan = hostLanAddress() ?? "203.0.113.1";
     const canary = await startCanaryServer(t);
     const { httpHooks, env } = createHttpHooks({ allowedHosts: [] });
 
@@ -391,6 +392,7 @@ for (const backend of backends) {
       `curl -sS -m 5 -o /dev/null -w 'canary %{http_code}\\n' http://${lan}:${canary.port}/ 2>&1; echo "virtio: $(cat /sys/bus/virtio/devices/*/device | tr '\\n' ' ')"`,
     ]);
     assert.match(result.stdout, /canary 403/, result.stdout);
+    assert.match(result.stdout, /0x0002/, result.stdout);
     assert.doesNotMatch(result.stdout, /0x0013/, result.stdout);
     assert.equal(canary.connections(), 0, "guest bypassed the network policy");
   });
