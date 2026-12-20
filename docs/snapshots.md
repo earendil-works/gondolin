@@ -393,23 +393,43 @@ host:
 | krun on macOS | a flush of macOS's buffers, without asking the drive to flush its cache (libkrun's relaxed sync) | a VMM crash and a macOS crash; a power cut can lose what the drive had not written yet |
 | Firecracker | nothing (no flush support); writes reach the host's page cache | a VMM crash, not a host crash |
 
-**Read-only boots** (`sandbox.rootDiskReadOnly`) of such a disk see the
-filesystem as the guest last flushed it, `fsync`ed changes included: on QEMU
-and krun the daemon attaches the disk below a throwaway writable layer
-(QEMU's `snapshot=on`, a qcow2 overlay on krun), the guest's kernel replays
-the journal into that layer and the guest mounts its root read-only. The disk
-itself is never written, and the layer goes with the VM. A read-only VM cannot
-be checkpointed. A guest image older than this version ignores `ro` and mounts the root read-write over the layer (its writes are discarded with the VM). Firecracker has no such layer: it refuses a read-only disk
-whose journal needs replaying (boot it read-write once first). A block device
-given as the root disk is attached read-only as it is, so it must have been
-unmounted cleanly. `rootfs.mode: "readonly"` attaches the image's own rootfs,
-which never needs a replay.
+**Read-only boots** (`sandbox.rootDiskReadOnly`, `rootfs.mode: "readonly"`)
+see the filesystem as the guest last flushed it, `fsync`ed changes included,
+and never write the disk:
+
+- A disk whose filesystem is clean is attached as a read-only device, as
+  always.
+- A disk whose journal needs replaying (its VM was stopped or killed without
+  unmounting it, which includes every `vm.close()`) is attached below a
+  throwaway writable layer (QEMU's `snapshot=on`, a qcow2 overlay on krun) and
+  the guest is told to mount its root read-only (`ro`, the first argument of
+  the kernel command line). The guest's kernel replays the journal into the
+  layer, which goes with the VM. A read-only VM cannot be checkpointed. On
+  krun the kernel mounts the root itself and honours `ro` with any image; on
+  QEMU the guest's initramfs does, and a view is refused for an image built
+  before this version (its manifest lacks the `root-ro` feature), which would
+  mount the root read-write over the layer. The guest's root user can still
+  remount it read-write and write into the layer: the disk stays untouched,
+  but the layer grows on the host (in the daemon's session directory under
+  the temporary directory on krun, in QEMU's `TMPDIR` on QEMU) up to the
+  disk's virtual size.
+- Firecracker has no such layer: it refuses a read-only disk whose journal
+  needs replaying. Replay it offline (`e2fsck -E journal_only DISK` on a raw
+  disk no VM uses); booting it read-write does not help, since that leaves
+  the journal to be replayed again.
+- A block device given as the root disk is attached read-only as it is, so
+  it must have been unmounted cleanly.
 
 The guest never mounts a root disk without replaying its journal (that would
-show stale or inconsistent contents) and never falls back to read-only: a
-disk whose journal cannot be replayed (corrupt, or read-only through an older
-`gondolind`) fails the boot, with the reason on the console
-(`sandbox.console: "stdio"`).
+show stale or inconsistent contents) and never retries a failed mount
+read-only (a filesystem marked read-only with `tune2fs -O read-only` still
+mounts read-only): a disk whose journal cannot be replayed (corrupt, or
+read-only through an older `gondolind`) fails the boot. The SDK then reports a
+start timeout; the reason is in the guest's console, which the daemon passes
+on with protocol debugging (`GONDOLIN_DEBUG=protocol`, `sandbox.debug:
+["protocol"]`). A kernel command line longer than the guest kernel takes
+(2047 bytes, for example with many long tmpfs paths) is refused at start: the
+kernel would cut it and drop the arguments at its end.
 
 Disks made from older images have no journal and still boot as before. To
 give one a journal, run `tune2fs -O has_journal /dev/vda` in the guest (the
