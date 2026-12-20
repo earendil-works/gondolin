@@ -483,6 +483,15 @@ Commands run through the socket get the session's default environment
 (`VMOptions.env`, secret placeholders included) in front of their own, as
 `vm.exec()` does.
 
+A client asks for a checkpoint with `{ type: "snapshot", id, path }`
+(`gondolin snapshot`), answered by `{ type: "snapshot_response", id, path,
+name }` or a `snapshot_failed` error. When a VM on its own root disk failed
+after the disk moved, that error also has `recovery_path`: the absolute path
+the disk was left at (`.<name>.partial-<pid>-<random>` beside `path`), for a
+supervisor to restore without reading the message. An answer that waits more
+than 10 s for its client to read it (behind output it has not read) counts
+as delivered, and the connection is dropped.
+
 To keep a VM running for other processes without writing a supervisor, use
 [`gondolin serve`](./cli.md#gondolin-serve).
 

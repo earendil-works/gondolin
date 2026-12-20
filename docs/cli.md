@@ -450,7 +450,12 @@ line:
 speaking the session socket protocol ([Sessions](./exec.md#sessions-and-attaching-from-outside))
 reach it; each command is hung up when its client goes away. A `serve` that
 cannot listen on its session socket does not report ready: it stops with
-status 1.
+status 1. The start (boot, the guest's mounts, a `rootfs.size` resize) is
+bounded by `GONDOLIN_START_TIMEOUT_MS` (60 s for the static CLI, 120 s for
+the Node CLI by default): a guest that never comes up (a disk it cannot
+mount) ends `serve` with status 1 and `vm startup timed out`. A signal
+during the start ends it at once (status 1), and so does the death of the
+process that started a `--detach`ed `serve`.
 
 Stopping and exit status:
 
@@ -458,15 +463,23 @@ Stopping and exit status:
   whole process group: the VMM and the daemon run in process groups of their
   own, so only `serve` gets it): the guest flushes its filesystems (`sync`),
   then the VM is closed, so what the guest wrote reaches a persistent root
-  disk. Exit status 0, or 1 when the flush failed or timed out (10 s). A
-  closed stderr (whoever read `serve`'s messages went away) changes nothing.
-  During a snapshot the signal waits for it: its client gets the answer, and
-  the status is the snapshot's (a snapshot refused before the VM stopped
-  makes it an ordinary stop).
+  disk. Exit status 0, or 1 when the flush failed or timed out (10 s). The
+  flush is `sync`, then `sync -f /` (the root's own errors, which plain
+  `sync` cannot report); only a `sync` that does not know `-f` falls back to
+  plain `sync`, any other failure counts. A closed stderr (whoever read
+  `serve`'s messages went away) changes nothing. During a snapshot the
+  signal waits for it: its client gets the answer, and the status is the
+  snapshot's (a snapshot refused before the VM stopped makes it an ordinary
+  stop). Once the stop began, snapshots are refused (`cannot snapshot: the
+  session is stopping`).
 - `SIGHUP` (a terminal or parent going away) is ignored.
 - The VM stopping by itself (also before the ready line, or before
   `--detach` returned): status 1, with the reason (`VM exited with signal
-  SIGKILL`), and no ready line for a VM known to have stopped.
+  SIGKILL`), and no ready line for a VM known to have stopped. A VM that
+  stops while `--detach` hands its line over (the line may have been
+  printed already) makes `--detach` fail (status 1, `serve stopped right
+  after its ready line`) and the detached `serve` remove its state file: a
+  line counts only with status 0.
 - `gondolin snapshot` of the session flushes the guest's filesystems (the
   snapshot fails, and nothing changes, when that fails), then stops the VM
   and writes the checkpoint. `serve` exits 0 once it is written and the
@@ -485,7 +498,12 @@ Stopping and exit status:
   that no later attempt reuses; the error says where, and the socket's
   `snapshot_failed` error carries it as `recovery_path`. A checkpoint
   already at the path is replaced only by a complete one, and `gondolin
-  snapshot` never takes it for the answer.
+  snapshot` never takes it for the answer. The checkpoint path may not be a
+  file the disk is backed by (a qcow2 disk on a raw backing file): that
+  snapshot is refused before anything moves (`the root disk is backed by
+  …`), the VM having stopped. A snapshot's answer waits at most 10 s for a
+  client that does not read it (behind output it has not read): then it
+  counts as delivered, the connection is dropped and `serve` stops.
 - The ready line is the handoff: if it cannot be written (whoever started
   `serve` went away), `serve` stops with status 1 and removes its state file.
 
@@ -514,7 +532,10 @@ attaching it read-only can share it, but not with a writer. The lock is a
 file next to the disk (`.gondolin-disk-<device>-<inode>.lock` in the
 directory of its real path, readable by every user), held while the VM runs
 and removed by the last holder, so it holds for every process on the machine
-whatever its cache directory. A disk in a read-only location (a directory
+whatever its cache directory. The lock is taken for the file the path names
+when the lock is obtained (a name repointed while it waited is followed),
+and that very file is what the VM attaches; a VMM start finding another file
+under the locked path fails. A disk in a read-only location (a directory
 nobody may write to, a read-only filesystem) where no lock file exists yet is
 not locked; when the lock cannot be taken for another reason (an existing
 lock file this process may not open, a filesystem without `flock`) a writable

@@ -173,6 +173,11 @@ implementation, for local and remote VMs alike:
   new one is complete.
 - Checkpoints keep their format: files created by earlier releases resume as
   before.
+- A checkpoint of a VM on its own disk flushes the guest first and fails
+  when the flush does (`sync -f /` reporting a write error included; a
+  `sync` without `-f` falls back to plain `sync`), and a checkpoint onto the
+  file the disk is backed by is refused (it used to replace that file with
+  an overlay backed by itself).
 
 Security fix: resuming a crafted checkpoint could expose host files to the
 guest, because its qcow2 header was handed to the VMM with only the backing

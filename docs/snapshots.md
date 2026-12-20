@@ -327,20 +327,25 @@ read-only location (a directory nobody may write to, a read-only filesystem)
 without a lock file there is not locked. When the lock cannot be taken for
 another reason (an existing lock file the process may not open, a filesystem
 without `flock`), a writable disk is refused (`… is not used without its
-lock`) and a read-only one is not locked.
+lock`) and a read-only one is not locked. The lock belongs to the file the
+disk's path names once the lock is taken, and the VM attaches that file (a
+symlink repointed meanwhile is followed, never half).
 
 A checkpoint of a VM on its own disk moves the disk (not a copy) into the
 checkpoint: the file itself, also when the disk was given as a symlink. The
-guest's filesystems are flushed first (`sync`, then `sync -f /` where it
-knows `-f`, independent of the VM's `env`, at most 10 s); when that fails the
-checkpoint fails and nothing changes. When the export fails after the disk
-moved, or its answer is lost, the disk is left next to the checkpoint path as
-`.<checkpoint name>.partial-<pid>-<random>` (each attempt its own name; no
-later attempt replaces it): the error says where, in its message and as
-`recoveryPath` (`vm.checkpoint()`; `recovery_path` in a session socket's
-`snapshot_failed`). An existing checkpoint at the path is replaced only by a
-complete one. One checkpoint of a VM at a time: another one meanwhile is
-refused.
+guest's filesystems are flushed first (`sync`, then `sync -f /`, independent
+of the VM's `env`, at most 10 s; only a `sync` that does not know `-f` falls
+back to plain `sync`); when that fails the checkpoint fails and nothing
+changes. When the export fails after the disk moved, or its answer is lost,
+or the VM's shutdown after it fails (a VFS provider's `close()`), the disk is
+left next to the checkpoint path as `.<checkpoint name>.partial-<pid>-<random>`
+(each attempt its own name; no later attempt replaces it): the error says
+where, in its message and as `recoveryPath` (`vm.checkpoint()`;
+`recovery_path` in a session socket's `snapshot_failed`). An existing
+checkpoint at the path is replaced only by a complete one, and never a file
+the disk is backed by (a qcow2 disk on a raw backing file): that checkpoint is
+refused before the disk moves. One checkpoint of a VM at a time: another one
+meanwhile is refused.
 
 The disk and every file in its backing chain must exist and be regular
 files when the VM starts. The exception is a block device attached raw
