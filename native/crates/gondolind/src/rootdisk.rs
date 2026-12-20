@@ -564,33 +564,53 @@ const EXT4_INCOMPAT_RECOVER: u32 = 0x4;
 
 /// Whether the disk (its guest view, through a qcow2 chain too) holds an
 /// ext4 filesystem whose journal needs replaying (its VM did not unmount
-/// it); `false` for anything else.
-pub fn ext4_needs_recovery(path: &Path, format: Format) -> bool {
+/// it); `Ok(false)` for anything else that could be read, an error when
+/// the superblock cannot be read (callers fail closed: a qcow2 with
+/// compressed clusters, for one, is readable by the VMM but not here).
+pub fn ext4_needs_recovery(path: &Path, format: Format) -> Result<bool, String> {
     let mut sb = [0u8; 1024];
-    let Ok(mut layers) = qcow2::open_layers(path, format) else { return false };
-    if qcow2::read_at(&mut layers, 1024, &mut sb).is_err() {
-        return false;
-    }
-    u16::from_le_bytes([sb[0x38], sb[0x39]]) == EXT4_MAGIC
+    let mut layers = qcow2::open_layers(path, format)?;
+    qcow2::read_at(&mut layers, 1024, &mut sb)
+        .map_err(|e| format!("cannot read the superblock of {}: {e}", path.display()))?;
+    Ok(u16::from_le_bytes([sb[0x38], sb[0x39]]) == EXT4_MAGIC
         && u32::from_le_bytes(sb[EXT4_SB_INCOMPAT..EXT4_SB_INCOMPAT + 4].try_into().unwrap())
             & EXT4_INCOMPAT_RECOVER
-            != 0
+            != 0)
 }
 
 /// Guest image feature: its initramfs mounts the root read-only when the
 /// kernel command line says `ro` (`manifest.features`)
 pub const IMAGE_FEATURE_ROOT_RO: &str = "root-ro";
 
-/// Whether the image whose kernel is `kernel` lists `feature` in the
-/// `manifest.json` beside it (`false` without one).
-fn image_has_feature(kernel: &str, feature: &str) -> bool {
-    let Some(dir) = Path::new(kernel).parent() else { return false };
-    let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else { return false };
-    let Ok(manifest) = gondolin_wire::json::parse(&text) else { return false };
-    matches!(
-        crate::fields::Fields::of(&manifest).get("features"),
+/// Whether the initramfs at `initrd` is an image's that implements
+/// `feature`: the `manifest.json` beside it names it as its initramfs (with
+/// a matching checksum when it lists one) and lists the feature. The reason
+/// otherwise. Explicit asset paths from several images, or an initramfs
+/// outside its image directory, cannot be told apart from an old one.
+fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), String> {
+    let path = Path::new(initrd);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let Some(manifest) = gondolin_assets::manifest::load_manifest(dir) else {
+        return Err(format!("no manifest.json beside the initramfs {initrd}"));
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if manifest.asset_files().initramfs != name {
+        return Err(format!("the manifest.json beside {initrd} describes another initramfs"));
+    }
+    if let Some(sum) =
+        manifest.checksums.as_ref().map(|c| c.initramfs.clone()).filter(|s| !s.is_empty())
+        && gondolin_assets::manifest::sha256_file(path).ok().as_deref() != Some(sum.as_str())
+    {
+        return Err(format!("{initrd} does not match the checksum in the manifest.json beside it"));
+    }
+    let listed = matches!(
+        manifest.extra_field("features"),
         Some(gondolin_wire::Value::Array(items)) if items.iter().any(|f| f.as_text() == Some(feature))
-    )
+    );
+    if !listed {
+        return Err(format!("the manifest.json beside {initrd} lists no \"{feature}\" feature"));
+    }
+    Ok(())
 }
 
 /// A read-only boot of `disk` (a validated raw or qcow2 file, attached
@@ -600,35 +620,38 @@ fn image_has_feature(kernel: &str, feature: &str) -> bool {
 /// all). So it is attached below a throwaway writable layer (krun: a qcow2
 /// overlay `dir/name`; QEMU: `snapshot=on`) and the guest mounts its root
 /// read-only (`ro` on the kernel command line). A clean disk stays a
-/// read-only device, as before. QEMU's initramfs must know `ro` (an older
-/// image would mount the root read-write over the layer): refused unless
-/// the image's manifest says so. Returns whether it made a view.
+/// read-only device, as before; one whose superblock cannot be read here
+/// becomes a view too (a view is right for a clean disk as well). QEMU's
+/// initramfs must know `ro` (an older image would mount the root read-write
+/// over the layer): refused unless the initramfs's manifest says so.
+/// Returns whether it made a view.
 fn read_only_view(
     disk: &mut RootDisk,
     dir: &Path,
-    name: &str,
     krun: bool,
-    kernel: &str,
+    initrd: &str,
 ) -> Result<bool, String> {
     let path = PathBuf::from(&disk.path);
     let format = Format::parse(&disk.format)?;
-    if !ext4_needs_recovery(&path, format) {
-        return Ok(false);
-    }
+    let why = match ext4_needs_recovery(&path, format) {
+        Ok(false) => return Ok(false),
+        Ok(true) => "needs its journal replayed (its VM was not shut down cleanly)".to_string(),
+        Err(e) => format!("cannot be checked for a journal to replay ({e})"),
+    };
     if krun {
-        let overlay = dir.join(name);
+        let overlay = dir.join("rootfs-view.qcow2");
         qcow2::create_overlay(&overlay, &disk.path, format, None)?;
         disk.path = overlay.display().to_string();
         disk.format = "qcow2".into();
         disk.snapshot = false;
     } else {
-        if !image_has_feature(kernel, IMAGE_FEATURE_ROOT_RO) {
+        if let Err(reason) = initramfs_has_feature(initrd, IMAGE_FEATURE_ROOT_RO) {
             return Err(format!(
-                "root disk {} needs its journal replayed (its VM was not shut down cleanly), which a \
-                 read-only boot does below a throwaway layer; this guest image would then mount it \
-                 read-write (its manifest.json lists no \"{IMAGE_FEATURE_ROOT_RO}\" feature): use an \
-                 image built with this version of Gondolin, vmm=krun, or replay the journal offline \
-                 (e2fsck -E journal_only on a raw disk no VM uses)",
+                "root disk {} {why}, so a read-only boot attaches it below a throwaway layer; this \
+                 initramfs cannot be shown to mount the root read-only then ({reason}): use an \
+                 image built with this version of Gondolin (its own directory, not explicit paths \
+                 from several images), vmm=krun, or replay the journal offline (e2fsck -E \
+                 journal_only on a raw disk no VM uses)",
                 path.display()
             ));
         }
@@ -652,7 +675,7 @@ pub fn prepare(
     krun: bool,
     imported: Option<&Path>,
 ) -> Result<PreparedDisk, String> {
-    let kernel = vm.kernel_path.clone();
+    let initrd = vm.initrd_path.clone();
     let Some(disk) = vm.root_disk.as_mut() else { return Ok(PreparedDisk::default()) };
     if !disk.path.is_empty() {
         // it may become a backing file name, which is relative to the overlay
@@ -712,10 +735,7 @@ pub fn prepare(
         if let Some(bytes) = size {
             qcow2::ensure_min_size(path, format, bytes)?;
         }
-        if disk.read_only
-            && !disk.snapshot
-            && read_only_view(disk, dir, "rootfs-view.qcow2", krun, &kernel)?
-        {
+        if disk.read_only && !disk.snapshot && read_only_view(disk, dir, krun, &initrd)? {
             return Ok(PreparedDisk { overlay: None, mount_ro: true });
         }
         let writable = !disk.read_only && !disk.snapshot && format == Format::Qcow2;
@@ -758,7 +778,7 @@ pub fn prepare(
             disk.read_only = true;
             disk.snapshot = false;
             // an image's rootfs that a VM once used read-write
-            if read_only_view(disk, dir, "rootfs-view.qcow2", krun, &kernel)? {
+            if read_only_view(disk, dir, krun, &initrd)? {
                 return Ok(PreparedDisk { overlay: None, mount_ro: true });
             }
         }
@@ -840,17 +860,6 @@ pub fn prepare_raw(vm: &mut VmConfig, dir: &Path) -> Result<(), String> {
     match disk.mode.take().as_deref() {
         // the controller's own disk: as is, unless its writes are to be discarded
         None if disk.snapshot => discard_writes(disk)?,
-        None if disk.read_only
-            && !is_block_device(&path)
-            && ext4_needs_recovery(&path, Format::Raw) =>
-        {
-            // no layer to replay into here, and skipping the replay shows
-            // stale or inconsistent contents
-            return Err(format!(
-                "root disk {} needs its journal replayed (its VM was not shut down cleanly) and vmm=firecracker cannot attach it read-only below a throwaway layer: replay the journal offline (e2fsck -E journal_only on the disk while no VM uses it), or use qemu or krun",
-                path.display()
-            ));
-        }
         None => {}
         Some("readonly") => {
             if size.is_some() {
@@ -875,6 +884,25 @@ pub fn prepare_raw(vm: &mut VmConfig, dir: &Path) -> Result<(), String> {
             );
         }
         qcow2::ensure_min_size(Path::new(&disk.path), Format::Raw, bytes)?;
+    }
+    // attached read-only (an own disk, `readonly` mode, or the lower layer of
+    // the guest's overlay): no layer to replay into here, and skipping the
+    // replay shows stale or inconsistent contents
+    let attached = Path::new(&disk.path);
+    if (disk.read_only || disk.snapshot) && !is_block_device(attached) {
+        let why = match ext4_needs_recovery(attached, Format::Raw) {
+            Ok(false) => None,
+            Ok(true) => {
+                Some("needs its journal replayed (its VM was not shut down cleanly)".to_string())
+            }
+            Err(e) => Some(format!("cannot be checked for a journal to replay ({e})")),
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "root disk {} {why} and vmm=firecracker cannot attach it read-only below a throwaway layer: replay the journal offline (e2fsck -E journal_only on the disk while no VM uses it), or use qemu or krun",
+                attached.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -1556,20 +1584,21 @@ mod tests {
         let t = TempDir::new("sb");
         let raw = t.0.join("box.raw");
         std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
-        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        assert!(!ext4_needs_recovery(&raw, Format::Raw).unwrap());
         // the flag bit without the ext4 magic is not ext4
         let mut data = vec![0u8; 1 << 20];
         data[1024 + 0x60] = 0x4;
         std::fs::write(&raw, &data).unwrap();
-        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        assert!(!ext4_needs_recovery(&raw, Format::Raw).unwrap());
         ext4_disk(&raw, false);
-        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        assert!(!ext4_needs_recovery(&raw, Format::Raw).unwrap());
         ext4_disk(&raw, true);
-        assert!(ext4_needs_recovery(&raw, Format::Raw));
+        assert!(ext4_needs_recovery(&raw, Format::Raw).unwrap());
         let top = t.0.join("top.qcow2");
         qcow2::create_overlay(&top, &raw.display().to_string(), Format::Raw, None).unwrap();
-        assert!(ext4_needs_recovery(&top, Format::Qcow2));
-        assert!(!ext4_needs_recovery(&t.0.join("missing"), Format::Raw));
+        assert!(ext4_needs_recovery(&top, Format::Qcow2).unwrap());
+        // unreadable: an error, never "clean"
+        assert!(ext4_needs_recovery(&t.0.join("missing"), Format::Raw).is_err());
     }
 
     #[test]
@@ -1583,9 +1612,51 @@ mod tests {
         ext4_disk(&raw, true);
         let err = prepare_raw(&mut vm.clone(), &t.0).unwrap_err();
         assert!(err.contains("needs its journal replayed") && err.contains("e2fsck"), "{err}");
-        // writable: the guest replays it
+        // an image rootfs in `readonly` mode, or below the guest's overlay
+        // (`memory`, `cow`): attached read-only as well
+        for mode in ["readonly", "memory", "cow"] {
+            let err = prepare_raw(&mut raw_vm(Some(mode), &raw), &t.0).unwrap_err();
+            assert!(err.contains("needs its journal replayed"), "{mode}: {err}");
+        }
+        // writable: the guest replays it (also a copy to grow)
         let mut rw = raw_vm(None, &raw);
         prepare_raw(&mut rw, &t.0).unwrap();
+        let mut grown = raw_vm(Some("cow"), &raw);
+        grown.root_disk.as_mut().unwrap().size = Some(2 << 20);
+        prepare_raw(&mut grown, &t.0).unwrap();
+    }
+
+    /// A superblock that cannot be read here (a qcow2 with compressed
+    /// clusters, which the VMM reads) is never taken for clean: a view.
+    #[test]
+    fn unreadable_superblocks_become_views() {
+        let t = TempDir::new("unreadable");
+        let raw = t.0.join("box.raw");
+        ext4_disk(&raw, true);
+        let compressed = t.0.join("box.qcow2");
+        let converted = std::process::Command::new("qemu-img")
+            .args(["convert", "-f", "raw", "-O", "qcow2", "-c"])
+            .arg(&raw)
+            .arg(&compressed)
+            .status();
+        if !converted.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no qemu-img");
+            return;
+        }
+        let err = ext4_needs_recovery(&compressed, Format::Qcow2).unwrap_err();
+        assert!(err.contains("superblock"), "{err}");
+        let mut vm = VmConfig {
+            root_disk: Some(RootDisk { read_only: true, ..disk(None, &compressed, "qcow2") }),
+            ..crate::tests::test_vm()
+        };
+        assert!(prepare(&mut vm, &t.0, true, None).unwrap().mount_ro);
+        let mut vm = VmConfig {
+            root_disk: Some(RootDisk { read_only: true, ..disk(None, &compressed, "qcow2") }),
+            initrd_path: "/nowhere/initramfs.cpio.lz4".into(),
+            ..crate::tests::test_vm()
+        };
+        let err = prepare(&mut vm, &t.0, false, None).unwrap_err();
+        assert!(err.contains("cannot be checked for a journal"), "{err}");
     }
 
     /// A read-only disk whose journal needs replaying is a view: below a
@@ -1599,9 +1670,9 @@ mod tests {
         ext4_disk(&raw, true);
         let before = std::fs::read(&raw).unwrap();
         let ro = |d: RootDisk| RootDisk { read_only: true, ..d };
-        let vm_with = |d: RootDisk, kernel: &str| VmConfig {
+        let vm_with = |d: RootDisk, initrd: &str| VmConfig {
             root_disk: Some(d),
-            kernel_path: kernel.into(),
+            initrd_path: initrd.into(),
             ..crate::tests::test_vm()
         };
 
@@ -1618,11 +1689,33 @@ mod tests {
         // QEMU: snapshot=on, only with an image whose initramfs knows `ro`
         let mut vm = vm_with(ro(disk(None, &raw, "raw")), "/k");
         let err = prepare(&mut vm, &t.0, false, None).unwrap_err();
-        assert!(err.contains("root-ro"), "{err}");
+        assert!(err.contains("no manifest.json beside the initramfs"), "{err}");
         let image = t.0.join("image");
         std::fs::create_dir_all(&image).unwrap();
-        std::fs::write(image.join("manifest.json"), r#"{"features":["vsock","root-ro"]}"#).unwrap();
-        let kernel = image.join("vmlinuz-virt").display().to_string();
+        let initrd = image.join("initramfs.cpio.lz4");
+        std::fs::write(&initrd, b"an initramfs").unwrap();
+        let sum = gondolin_assets::manifest::sha256_file(&initrd).unwrap();
+        let manifest = |features: &str, initramfs: &str, sum: &str| {
+            let m = format!(
+                r#"{{"features":[{features}],"assets":{{"kernel":"vmlinuz-virt","initramfs":"{initramfs}","rootfs":"rootfs.ext4"}},"checksums":{{"kernel":"","initramfs":"{sum}","rootfs":""}}}}"#
+            );
+            std::fs::write(image.join("manifest.json"), m).unwrap();
+        };
+        let refused = |why: &str| {
+            let mut vm = vm_with(ro(disk(None, &raw, "raw")), initrd.to_str().unwrap());
+            let err = prepare(&mut vm, &t.0, false, None).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        };
+        // the manifest beside the initramfs decides (not the kernel's): it
+        // must describe this initramfs and list the feature
+        manifest(r#""vsock""#, "initramfs.cpio.lz4", &sum);
+        refused("lists no \"root-ro\" feature");
+        manifest(r#""vsock","root-ro""#, "other.cpio.lz4", &sum);
+        refused("describes another initramfs");
+        manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", &"0".repeat(64));
+        refused("does not match the checksum");
+        manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", &sum);
+        let kernel = initrd.display().to_string();
         let mut vm = vm_with(ro(disk(None, &raw, "raw")), &kernel);
         let p = prepare(&mut vm, &t.0, false, None).unwrap();
         assert_eq!(p, PreparedDisk { overlay: None, mount_ro: true });

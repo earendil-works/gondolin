@@ -1455,9 +1455,11 @@ async fn read_only_root_disks_are_views_mounted_ro() {
     data[1024 + 0x60] = 0x4 | 0x2;
     std::fs::write(&disk, data).unwrap();
     std::fs::write(dir.join("manifest.json"), r#"{"features":["root-ro"]}"#).unwrap();
+    std::fs::write(dir.join("initramfs.cpio.lz4"), b"initramfs").unwrap();
     let vm = VmConfig {
         qemu_path: vmm.display().to_string(),
         kernel_path: dir.join("vmlinuz-virt").display().to_string(),
+        initrd_path: dir.join("initramfs.cpio.lz4").display().to_string(),
         root_disk: Some(gondolin_proto::session::RootDisk {
             path: disk.display().to_string(),
             format: "raw".into(),
