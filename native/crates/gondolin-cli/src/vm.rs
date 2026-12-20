@@ -300,7 +300,7 @@ pub struct Vm {
 impl Vm {
     /// Configures, boots and waits for the guest (and its mounts).
     pub async fn start(prepared: Prepared) -> Result<Arc<Vm>, String> {
-        Vm::start_until(prepared, std::future::pending()).await
+        Vm::start_until(prepared, &mut std::future::pending()).await
     }
 
     /// [`Vm::start`], given up (the VM stopped, an error) when `cancel`
@@ -309,17 +309,8 @@ impl Vm {
     /// timeout.
     pub async fn start_until(
         prepared: Prepared,
-        cancel: impl std::future::Future<Output = String>,
+        cancel: &mut (impl std::future::Future<Output = String> + Unpin),
     ) -> Result<Arc<Vm>, String> {
-        check_vmm(&prepared)?;
-        let engine = Engine::start();
-        let etc = Arc::new(EtcStore::new());
-        if prepared.etc_mount_id.is_some() {
-            let etc = etc.clone();
-            engine.handle_request("vfs_call", Arc::new(move |p| etc.handle(p)));
-        }
-        let debug = prepared.configure["debug"].as_array().is_some_and(|a| !a.is_empty());
-        engine.log.store(debug, Ordering::Relaxed);
         let timeout = start_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         let timed_out = || {
@@ -328,7 +319,23 @@ impl Vm {
                 timeout.as_millis()
             )
         };
-        let mut cancel = std::pin::pin!(cancel);
+        let mut cancel = std::pin::Pin::new(cancel);
+        // the VMM binary's check is part of the start: bounded, cancelled
+        match select2(tokio::time::timeout_at(deadline, check_vmm(&prepared)), cancel.as_mut())
+            .await
+        {
+            Either::Left(Ok(r)) => r?,
+            Either::Left(Err(_)) => return Err(timed_out()),
+            Either::Right(why) => return Err(why),
+        }
+        let engine = Engine::start();
+        let etc = Arc::new(EtcStore::new());
+        if prepared.etc_mount_id.is_some() {
+            let etc = etc.clone();
+            engine.handle_request("vfs_call", Arc::new(move |p| etc.handle(p)));
+        }
+        let debug = prepared.configure["debug"].as_array().is_some_and(|a| !a.is_empty());
+        engine.log.store(debug, Ordering::Relaxed);
         let boot = tokio::time::timeout_at(deadline, async {
             engine
                 .request_value("configure", json_to_cbor(&prepared.configure))
@@ -678,7 +685,7 @@ fn escape_proc_mounts(p: &str) -> String {
 }
 
 /// `ensureVmmAvailable`: the VMM binary must run.
-fn check_vmm(prepared: &Prepared) -> Result<(), String> {
+async fn check_vmm(prepared: &Prepared) -> Result<(), String> {
     let vm = &prepared.configure["vm"];
     let krun = vm["vmm"].as_text() == Some("krun");
     if vm["vmm"].as_text() == Some("firecracker") {
@@ -693,13 +700,61 @@ fn check_vmm(prepared: &Prepared) -> Result<(), String> {
     if krun {
         return Ok(());
     }
-    match std::process::Command::new(path)
+    // in a process group of its own, killed with what it started when the
+    // check is given up (dropped: a timeout or a cancelled start)
+    use std::os::unix::process::CommandExt;
+    let spawned = std::process::Command::new(path)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-    {
+        .process_group(0)
+        .spawn();
+    let status = match spawned {
+        Ok(mut child) => {
+            // killed only while not reaped (its group's number is ours
+            // until then): the waiting thread marks it under the lock first
+            let pid = child.id();
+            let reaped = Arc::new(Mutex::new(false));
+            struct KillGroup(u32, Arc<Mutex<bool>>, bool);
+            impl Drop for KillGroup {
+                fn drop(&mut self) {
+                    let reaped = self.1.lock().unwrap();
+                    if !self.2 && !*reaped {
+                        // SAFETY: kill(2) on the group this check created,
+                        // not reaped yet.
+                        unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) };
+                    }
+                }
+            }
+            let mut guard = KillGroup(pid, reaped.clone(), false);
+            let status = tokio::task::spawn_blocking(move || {
+                // SAFETY: waitid with WNOWAIT on our own child leaves it
+                // unreaped; `info` is plain data.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    while libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    ) != 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                }
+                let mut reaped = reaped.lock().unwrap();
+                *reaped = true;
+                child.wait()
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            guard.2 = true;
+            status
+        }
+        Err(e) => Err(e),
+    };
+    match status {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("{path} --version failed ({s})")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -34,7 +34,7 @@ const SNAPSHOT_REFUSED: u8 = 2;
 impl Session {
     /// Starts the VM and registers it.
     pub async fn start(prepared: Prepared, label: String) -> Result<Session, String> {
-        Session::start_until(prepared, label, std::future::pending()).await
+        Session::start_until(prepared, label, std::future::pending::<String>()).await
     }
 
     /// [`Session::start`], given up when `cancel` resolves before the VM is
@@ -44,9 +44,17 @@ impl Session {
         label: String,
         cancel: impl std::future::Future<Output = String>,
     ) -> Result<Session, String> {
-        let vm = Vm::start_until(prepared, cancel).await?;
+        let mut cancel = Box::pin(cancel);
+        let vm = Vm::start_until(prepared, &mut cancel).await?;
         let id = crate::util::uuid_v4();
-        registry::gc().await;
+        // still part of the start (a registry with many entries takes a
+        // while): a cancel ends it before anything is published
+        if let gondolind::util::Either::Right(why) =
+            gondolind::util::select2(Box::pin(registry::gc()), cancel.as_mut()).await
+        {
+            vm.close().await;
+            return Err(why);
+        }
         // published once its socket listens (a concurrent gc takes a
         // session with metadata and no listening socket for a dead one)
         let info = registry::session_info(&id, Some(label));
