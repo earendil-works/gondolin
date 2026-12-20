@@ -25,7 +25,17 @@ pub struct Session {
 impl Session {
     /// Starts the VM and registers it.
     pub async fn start(prepared: Prepared, label: String) -> Result<Session, String> {
-        let vm = Vm::start(prepared).await?;
+        Session::start_until(prepared, label, std::future::pending()).await
+    }
+
+    /// [`Session::start`], given up when `cancel` resolves before the VM is
+    /// up (see [`Vm::start_until`]).
+    pub async fn start_until(
+        prepared: Prepared,
+        label: String,
+        cancel: impl std::future::Future<Output = String>,
+    ) -> Result<Session, String> {
+        let vm = Vm::start_until(prepared, cancel).await?;
         let id = crate::util::uuid_v4();
         registry::gc().await;
         // published once its socket listens (a concurrent gc takes a

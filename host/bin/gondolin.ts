@@ -2223,16 +2223,30 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
     fs.readSync(logFd, buf, 0, buf.length, start);
     writeAllSync(2, buf);
   };
+  // the ready line, then (after the acknowledgement) the child's
+  // confirmation that its VM still ran: one more byte
+  let resolveConfirmed!: (confirmed: boolean) => void;
+  const confirmed = new Promise<boolean>((resolve) => {
+    resolveConfirmed = resolve;
+  });
   const line = await new Promise<string | null>((resolve) => {
     let buffered = "";
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
       buffered += chunk;
       const nl = buffered.indexOf("\n");
-      if (nl !== -1) resolve(buffered.slice(0, nl));
+      if (nl === -1) return;
+      resolve(buffered.slice(0, nl));
+      if (buffered.length > nl + 1) resolveConfirmed(true);
     });
-    child.stdout!.on("end", () => resolve(null));
-    child.on("error", () => resolve(null));
+    child.stdout!.on("end", () => {
+      resolve(null);
+      resolveConfirmed(false);
+    });
+    child.on("error", () => {
+      resolve(null);
+      resolveConfirmed(false);
+    });
   });
   if (line === null) {
     ack.destroy();
@@ -2242,7 +2256,6 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
     console.error("Error: serve failed to start");
     return code === 0 ? 1 : code;
   }
-  child.stdout!.destroy();
   if (!writeAllSync(1, Buffer.from(`${line}\n`))) {
     // the child hears nothing and stops
     ack.destroy();
@@ -2262,6 +2275,15 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
     console.error("Error: serve went away after its ready line");
     return 1;
   }
+  if (!(await confirmed)) {
+    // its VM stopped during the handoff: the line printed is void
+    await exited;
+    printMessages();
+    fs.closeSync(logFd);
+    console.error("Error: serve stopped right after its ready line");
+    return 1;
+  }
+  child.stdout!.destroy();
   fs.closeSync(logFd);
   ack.destroy();
   child.unref();
@@ -2401,10 +2423,17 @@ async function runServe(argv: string[]) {
   };
   // the VM stopped (a stop event came, also during a stop of serve's own)
   let vmStopped = false;
+  // the VM is up (vm.start() returned): a stop before closes it at once,
+  // there is nothing to flush and the start must not be waited out
+  let started = false;
   const finish = async (code: number, reason: string, sync: boolean) => {
     if (stopping) return;
     stopping = true;
     log(reason);
+    if (!started) {
+      await end(1);
+      return;
+    }
     // a snapshot being made owns the stop: its answer and its status
     const snapshot = vm.pendingCheckpoint();
     if (snapshot) {
@@ -2453,8 +2482,21 @@ async function runServe(argv: string[]) {
   });
   process.on("SIGTERM", () => void finish(0, "stopping (signal 15)", true));
   process.on("SIGINT", () => void finish(0, "stopping (signal 2)", true));
+  // a detached child reads its acknowledgement pipe from the start: its end
+  // before the ready line (the starting process went away) ends the start
+  const ack = args.detachedChild ? readDetachAck() : null;
+  void ack?.then((acked) => {
+    if (!acked && !started) {
+      void finish(
+        1,
+        "the starting process went away while serve started",
+        false,
+      );
+    }
+  });
   try {
     await vm.start();
+    started = true;
   } catch (err) {
     // a stop during the start ends serve on its own
     if (stopping) return;
@@ -2498,10 +2540,24 @@ async function runServe(argv: string[]) {
   }
   if (args.detachedChild) {
     // the starting process forwards the line, then says so
-    if (!(await readDetachAck())) {
+    if (!(await ack)) {
       await finish(
         1,
         "the starting process did not take the ready line; stopping",
+        false,
+      );
+      return;
+    }
+    // a VM that stopped meanwhile ends serve (onStop): no confirmation, the
+    // starting process fails
+    if (stopping || vmStopped) return;
+    const confirmedHandoff = await new Promise<boolean>((resolve) => {
+      process.stdout.write("1", (err) => resolve(!err));
+    });
+    if (!confirmedHandoff) {
+      await finish(
+        1,
+        "the starting process did not take the confirmation; stopping",
         false,
       );
       return;

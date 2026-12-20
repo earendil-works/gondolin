@@ -567,7 +567,41 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
     });
     let mut stop = crate::signals::subscribe(&[libc::SIGTERM, libc::SIGINT]);
 
-    let session = match Session::start(prepared, label).await {
+    // a detached child reads the acknowledgement pipe from the start: its
+    // end before the ready line (the starting process went away) ends the
+    // start, its byte after it is the acknowledgement
+    let mut ack = args.detached_child.then(|| {
+        let (tx, rx) = tokio::sync::watch::channel(None::<bool>);
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::FromRawFd;
+            // SAFETY: fd 3 is the acknowledgement pipe `detach` gave this
+            // process; nothing else owns it.
+            let mut ack = unsafe { std::fs::File::from_raw_fd(DETACH_ACK_FD) };
+            let mut byte = [0u8; 1];
+            let _ = tx.send(Some(matches!(ack.read(&mut byte), Ok(1))));
+        });
+        rx
+    });
+    // a signal, or the starting process gone, ends a start in progress
+    let cancel = {
+        let stop = &mut stop;
+        let ack = ack.clone();
+        async move {
+            let gone = async {
+                match ack {
+                    Some(mut rx) => {
+                        let _ = rx.wait_for(|v| v.is_some()).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            match select2(stop.recv(), gone).await {
+                Either::Left(sig) => format!("stopped by signal {sig} while starting"),
+                Either::Right(()) => "the starting process went away while serve started".into(),
+            }
+        }
+    };
+    let session = match Session::start_until(prepared, label, cancel).await {
         Ok(s) => s,
         Err(e) => {
             render_error(&e);
@@ -612,16 +646,15 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
     if args.detached_child {
         // the starting process forwards the line, then says so on fd 3
         // (closed unanswered: it could not, or it is gone)
-        let acked = tokio::task::spawn_blocking(|| {
-            use std::os::fd::FromRawFd;
-            // SAFETY: fd 3 is the acknowledgement pipe `detach` gave this
-            // process; nothing else owns it.
-            let mut ack = unsafe { std::fs::File::from_raw_fd(DETACH_ACK_FD) };
-            let mut byte = [0u8; 1];
-            matches!(ack.read(&mut byte), Ok(1))
-        });
+        let mut rx = ack.take().expect("a detached child reads its acknowledgement");
+        let acked = async move {
+            match rx.wait_for(|v| v.is_some()).await {
+                Ok(v) => v.unwrap_or(false),
+                Err(_) => false,
+            }
+        };
         let acked = match select2(acked, stop.recv()).await {
-            Either::Left(acked) => acked.unwrap_or(false),
+            Either::Left(acked) => acked,
             Either::Right(_) => false,
         };
         if !acked {
@@ -633,9 +666,23 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
             return 1;
         }
         if let Some(exit) = exited() {
-            // the starting process returned with a line for a dead VM: the
-            // state file is gone, and this is the last word in the log
+            // the starting process has a line for a dead VM: it waits for
+            // the confirmation below, gets none and fails
             say!("gondolin serve: the VM stopped right after its handoff: {exit}");
+            session.close().await;
+            if let Some(path) = &state_file {
+                remove_state_file(path, &line);
+            }
+            return 1;
+        }
+        // the confirmation: the starting process returns 0 on it (a VM that
+        // stops from here on is a stop of a running serve)
+        let confirmed = {
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"1").and_then(|()| out.flush())
+        };
+        if confirmed.is_err() {
+            render_error("the starting process did not take the confirmation; stopping");
             session.close().await;
             if let Some(path) = &state_file {
                 remove_state_file(path, &line);
@@ -868,7 +915,8 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
         let _ = stdin.write_all(text_doc.as_bytes());
     }
     let mut line = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
+    let mut child_out = child.stdout.take();
+    if let Some(out) = child_out.as_mut() {
         let mut byte = [0u8; 1];
         while let Ok(1) = out.read(&mut byte) {
             if byte[0] == b'\n' {
@@ -907,6 +955,15 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
         let _ = child.wait();
         print_messages(&mut log);
         render_error(&format!("serve went away after its ready line ({e})"));
+        return 1;
+    }
+    // the child's last word: its VM still ran once it had the
+    // acknowledgement (else it stops, and the line printed is void)
+    let mut confirmed = [0u8; 1];
+    if !child_out.as_mut().is_some_and(|out| matches!(out.read(&mut confirmed), Ok(1))) {
+        let _ = child.wait();
+        print_messages(&mut log);
+        render_error("serve stopped right after its ready line");
         return 1;
     }
     0

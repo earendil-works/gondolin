@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use crate::configure::{Prepared, json_to_cbor};
 use crate::engine::{ClientEvent, Engine};
 use crate::etc_mount::EtcStore;
+use gondolind::util::{Either, select2};
 
 /// `VFS_READY_ATTEMPTS` x `VFS_READY_SLEEP_SECONDS` (30 s): the mounts land a
 /// few ms after the guest reports the VFS ready, so poll often
@@ -299,6 +300,17 @@ pub struct Vm {
 impl Vm {
     /// Configures, boots and waits for the guest (and its mounts).
     pub async fn start(prepared: Prepared) -> Result<Arc<Vm>, String> {
+        Vm::start_until(prepared, std::future::pending()).await
+    }
+
+    /// [`Vm::start`], given up (the VM stopped, an error) when `cancel`
+    /// resolves first: a signal or the starting process going away. The
+    /// whole start, the guest's readiness included, is bounded by the start
+    /// timeout.
+    pub async fn start_until(
+        prepared: Prepared,
+        cancel: impl std::future::Future<Output = String>,
+    ) -> Result<Arc<Vm>, String> {
         check_vmm(&prepared)?;
         let engine = Engine::start();
         let etc = Arc::new(EtcStore::new());
@@ -309,7 +321,15 @@ impl Vm {
         let debug = prepared.configure["debug"].as_array().is_some_and(|a| !a.is_empty());
         engine.log.store(debug, Ordering::Relaxed);
         let timeout = start_timeout();
-        let result = tokio::time::timeout(timeout, async {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out = || {
+            format!(
+                "vm startup timed out after {}ms while waiting for guest readiness",
+                timeout.as_millis()
+            )
+        };
+        let mut cancel = std::pin::pin!(cancel);
+        let boot = tokio::time::timeout_at(deadline, async {
             engine
                 .request_value("configure", json_to_cbor(&prepared.configure))
                 .await
@@ -335,20 +355,17 @@ impl Vm {
                 .await;
             wait_running(&engine, &client).await?;
             Ok::<_, String>(client)
-        })
-        .await;
+        });
+        let result = match select2(boot, cancel.as_mut()).await {
+            Either::Left(Ok(r)) => r,
+            Either::Left(Err(_)) => Err(timed_out()),
+            Either::Right(why) => Err(why),
+        };
         let client = match result {
-            Ok(Ok(client)) => client,
-            Ok(Err(e)) => {
+            Ok(client) => client,
+            Err(e) => {
                 engine.shutdown().await;
                 return Err(e);
-            }
-            Err(_) => {
-                engine.shutdown().await;
-                return Err(format!(
-                    "vm startup timed out after {}ms while waiting for guest readiness",
-                    timeout.as_millis()
-                ));
             }
         };
         let vm = Vm {
@@ -359,7 +376,15 @@ impl Vm {
             next_client_id: AtomicU32::new(2),
             etc,
         };
-        if let Err(e) = vm.ready().await {
+        // the guest's mounts: a guest that never comes up (a disk it cannot
+        // mount) never answers, and must not hold the start forever
+        let ready = tokio::time::timeout_at(deadline, vm.ready());
+        let ready = match select2(ready, cancel.as_mut()).await {
+            Either::Left(Ok(r)) => r,
+            Either::Left(Err(_)) => Err(timed_out()),
+            Either::Right(why) => Err(why),
+        };
+        if let Err(e) = ready {
             vm.engine.shutdown().await;
             return Err(e);
         }
