@@ -13,6 +13,7 @@ import test from "node:test";
 
 import { VmCheckpoint } from "../src/checkpoint.ts";
 import { type CheckpointError, VM, type VmStopEvent } from "../src/vm/core.ts";
+import { MemoryProvider } from "../src/vfs/node/index.ts";
 import {
   scheduleForceExit,
   shouldSkipVmTests,
@@ -269,5 +270,52 @@ test("checkpoint: every failed export keeps its own recovery disk, named in reco
     } finally {
       await vm.close();
     }
+  }
+});
+
+test("checkpoint: a shutdown that fails after the export still says where the disk is", {
+  skip,
+  timeout: timeout * 2,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-closefail-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = await VM.create({ vfs: null, sandbox: { netEnabled: false } });
+  await base.checkpoint(path.join(dir, "base.qcow2"));
+  const disk = path.join(dir, "own.qcow2");
+  fs.copyFileSync(path.join(dir, "base.qcow2"), disk);
+  class FailingClose extends MemoryProvider {
+    async close() {
+      throw new Error("provider close failed");
+    }
+  }
+  const vm = await VM.create({
+    sandbox: {
+      netEnabled: false,
+      rootDiskPath: disk,
+      rootDiskFormat: "qcow2",
+      vfsProvider: new FailingClose(),
+    },
+  });
+  const w = await vm.exec(["/bin/sh", "-c", "echo kept > /opt/name"]);
+  assert.equal(w.exitCode, 0, w.stderr);
+  const err = (await vm.checkpoint(path.join(dir, "snap.qcow2")).then(
+    () => assert.fail("the checkpoint reported success"),
+    (e: Error) => e,
+  )) as CheckpointError;
+  assert.match(err.message, /provider close failed/);
+  assert.ok(err.recoveryPath, err.message);
+  assert.ok(fs.statSync(err.recoveryPath!).size > 0);
+  // the VM's disk, with its last write
+  const back = path.join(dir, "back.qcow2");
+  fs.renameSync(err.recoveryPath!, back);
+  const again = await VM.create({
+    vfs: null,
+    sandbox: { netEnabled: false, rootDiskPath: back, rootDiskFormat: "qcow2" },
+  });
+  try {
+    const r = await again.exec(["/bin/cat", "/opt/name"]);
+    assert.equal(r.stdout, "kept\n", r.stderr);
+  } finally {
+    await again.close();
   }
 });
