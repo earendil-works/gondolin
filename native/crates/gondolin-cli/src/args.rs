@@ -83,6 +83,45 @@ pub struct CommonOptions {
     pub deny_unlisted_hosts: bool,
     /// default environment of every command (`KEY=VALUE`; `serve`)
     pub guest_env: Vec<String>,
+    /// guest tmpfs mounts replacing the image's set (empty: none, scratch
+    /// paths on the root disk; absent: the image's; `serve`)
+    pub tmpfs: Option<Vec<TmpfsSpec>>,
+}
+
+/// One guest tmpfs mount (`VMOptions.tmpfs` entry).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmpfsSpec {
+    /// absolute, normalized guest path
+    pub path: String,
+    /// `size=` (bytes, `k`/`m`/`g` suffixed, or `%` of guest memory)
+    pub size: Option<String>,
+    /// octal mode of the mount root (`1777`)
+    pub mode: Option<String>,
+}
+
+/// The `gondolin.tmpfs=` kernel argument for `mounts` (`buildTmpfsAppend`):
+/// sorted so parents are mounted before their children; `none` for none.
+pub fn tmpfs_append(mounts: &[TmpfsSpec]) -> String {
+    let mut sorted: Vec<&TmpfsSpec> = mounts.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let entries: Vec<String> = sorted
+        .iter()
+        .map(|m| {
+            let mut parts = vec![m.path.clone()];
+            if let Some(size) = &m.size {
+                parts.push(format!("size={size}"));
+            }
+            if let Some(mode) = &m.mode {
+                parts.push(format!("mode={mode}"));
+            }
+            parts.join(":")
+        })
+        .collect();
+    if entries.is_empty() {
+        "gondolin.tmpfs=none".into()
+    } else {
+        format!("gondolin.tmpfs={}", entries.join(","))
+    }
 }
 
 /// `gondolin bash` arguments.

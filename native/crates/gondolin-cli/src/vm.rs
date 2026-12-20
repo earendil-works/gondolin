@@ -106,7 +106,7 @@ impl Client {
                             }
                         }
                         ClientEvent::Error { id: None, code, message, .. } => {
-                            eprintln!("gondolin: {code}: {message}");
+                            say!("gondolin: {code}: {message}");
                         }
                         ClientEvent::Closed => break,
                     }
@@ -488,12 +488,30 @@ impl Vm {
         let build_id = self.prepared.image.build_id.clone().ok_or(
             "cannot checkpoint: guest assets are missing manifest buildId (rebuild guest assets with a newer gondolin build)",
         )?;
-        // best-effort flush of guest buffers (the VMM is stopped abruptly)
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.run(&["/bin/sh", "-c", "sync; sync"]),
-        )
-        .await;
+        // flush the guest's buffers (the VMM is stopped abruptly): a private
+        // command line, and a failed flush fails the checkpoint before
+        // anything was stopped or moved; a VM that already stopped has
+        // nothing to flush
+        if self.engine.state().borrow().exit.is_none() {
+            let sync = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.run(&["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"]),
+            )
+            .await;
+            let failure = match sync {
+                Ok(Ok(r)) if r.exit_code == 0 => None,
+                Ok(Ok(r)) => Some(format!(
+                    "exited with {}: {}",
+                    r.exit_code,
+                    String::from_utf8_lossy(&r.stderr).trim()
+                )),
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some("timed out".into()),
+            };
+            if let Some(failure) = failure {
+                return Err(format!("cannot checkpoint: the guest's sync failed ({failure})"));
+            }
+        }
         // the session stops the VM, collapses a resumed checkpoint's chain
         // onto the rootfs and moves the disk next to the target; the target
         // is replaced only once the trailer is written (it may be the
@@ -509,6 +527,14 @@ impl Vm {
             )
             .await
             .map_err(|e| e.message);
+        // refused before the VM was stopped (not qcow2, read-only, ...): it
+        // keeps running, nothing was moved (the daemon stops the VM before
+        // it exports, so a later failure finds it stopped)
+        if let Err(err) = &exported
+            && self.engine.state().borrow().exit.is_none()
+        {
+            return Err(err.clone());
+        }
         self.engine.shutdown().await;
         // the controller's own disk is moved, not copied, into the export: a
         // failed or interrupted export may leave its only copy at `partial`

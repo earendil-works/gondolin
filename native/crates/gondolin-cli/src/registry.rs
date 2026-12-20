@@ -325,8 +325,10 @@ pub struct IpcContext {
     /// allocates daemon client ids
     pub next_client: Arc<dyn Fn() -> u32 + Send + Sync>,
     pub snapshot: Option<SnapshotFn>,
-    /// notified after a snapshot response was written (stop the session)
-    pub snapshot_done: mpsc::UnboundedSender<()>,
+    /// notified after a snapshot request was answered (or its client was
+    /// gone): `true` for a written snapshot (the session stopped), `false`
+    /// for a failed one
+    pub snapshot_done: mpsc::UnboundedSender<bool>,
     /// the session's stdin chunk limit in `bytes` (`max_stdin_bytes`):
     /// larger client messages are split
     pub max_stdin_bytes: usize,
@@ -390,27 +392,34 @@ type IdMap = (HashMap<u32, u32>, HashMap<u32, u32>);
 async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mutex<Ids>>) {
     let (mut rd, wr) = stream.into_split();
     // all writes go through one task (ordering)
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>, bool)>();
+    // the third field: a snapshot answer (whether the snapshot was written)
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>, Option<bool>)>();
     let snapshot_done = ctx.snapshot_done.clone();
     let writer = tokio::spawn(async move {
         let mut wr = wr;
         while let Some((kind, payload, snapshot)) = out_rx.recv().await {
             if write_server_frame(&mut wr, kind, &payload).await.is_err() {
-                if snapshot {
-                    let _ = snapshot_done.send(());
+                if let Some(ok) = snapshot {
+                    let _ = snapshot_done.send(ok);
+                }
+                // answers still queued are reported, not lost
+                while let Some((_, _, snapshot)) = out_rx.recv().await {
+                    if let Some(ok) = snapshot {
+                        let _ = snapshot_done.send(ok);
+                    }
                 }
                 break;
             }
-            if snapshot {
+            if let Some(ok) = snapshot {
                 let _ = wr.flush().await;
-                let _ = snapshot_done.send(());
+                let _ = snapshot_done.send(ok);
             }
         }
     });
     let send_json = {
         let out = out_tx.clone();
         move |v: Json| {
-            let _ = out.send((0, gondolin_wire::json::to_string(&v).into_bytes(), false));
+            let _ = out.send((0, gondolin_wire::json::to_string(&v).into_bytes(), None));
         }
     };
     // external <-> internal exec ids
@@ -489,7 +498,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                                 let _ = out2.send((
                                     0,
                                     gondolin_wire::json::to_string(&v).into_bytes(),
-                                    false,
+                                    None,
                                 ));
                             };
                             let release = |internal: u32| {
@@ -507,7 +516,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                                             let _ = out2.send((
                                                 1,
                                                 output_frame(ext, stdout, &data),
-                                                false,
+                                                None,
                                             ));
                                         }
                                     }
@@ -680,7 +689,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             let _ = out.send((
                                 0,
                                 gondolin_wire::json::to_string(&v).into_bytes(),
-                                true,
+                                Some(true),
                             ));
                         }
                         Err(e) => {
@@ -688,7 +697,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             let _ = out.send((
                                 0,
                                 gondolin_wire::json::to_string(&v).into_bytes(),
-                                false,
+                                Some(false),
                             ));
                         }
                     }

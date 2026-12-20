@@ -16,8 +16,9 @@ pub struct Session {
     /// the session IPC socket (absent when the session is not attachable)
     pub socket_path: Option<String>,
     ipc: Option<IpcServer>,
-    snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
-    /// a snapshot request is being served (the VM stops underneath the command)
+    snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>,
+    /// a snapshot request is being served (the VM stops underneath the
+    /// command); cleared when it fails
     snapshotting: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -41,8 +42,15 @@ impl Session {
             let snapshotting = snapshotting.clone();
             Arc::new(move |path: String| {
                 let vm = vm.clone();
+                let snapshotting = snapshotting.clone();
                 snapshotting.store(true, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async move { vm.checkpoint(&path).await })
+                Box::pin(async move {
+                    let res = vm.checkpoint(&path).await;
+                    if res.is_err() {
+                        snapshotting.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    res
+                })
             })
         };
         let next_client = {
@@ -67,7 +75,7 @@ impl Session {
         let ipc = match ipc {
             Ok(ipc) => Some(ipc),
             Err(e) => {
-                eprintln!("warning: session {id} is not attachable: {e}");
+                say!("warning: session {id} is not attachable: {e}");
                 registry::unregister(&id);
                 None
             }
@@ -82,29 +90,45 @@ impl Session {
         })
     }
 
-    /// Resolves once a snapshot request stopped this session.
-    pub async fn snapshotted(&self) {
-        if self.snapshot_done.lock().await.recv().await.is_none() {
-            std::future::pending::<()>().await;
+    /// Resolves once a snapshot request was answered: `true` when it was
+    /// written (it stopped this session), `false` when it failed.
+    pub async fn snapshotted(&self) -> bool {
+        match self.snapshot_done.lock().await.recv().await {
+            Some(ok) => ok,
+            None => std::future::pending().await,
         }
     }
 
     /// Runs a command's main future. When a snapshot stops the VM meanwhile,
     /// waits for the snapshot to be answered and returns `None`; termination
-    /// signals return their exit code.
+    /// signals return their exit code. A failed snapshot changes nothing.
     pub async fn run<F: std::future::Future<Output = i32>>(&self, main: F) -> Option<i32> {
         use gondolind::util::{Either, select2};
-        let code = match select2(main, select2(crate::commands::termination(), self.snapshotted()))
-            .await
-        {
-            Either::Left(code) => code,
-            Either::Right(Either::Left(code)) => return Some(code),
-            Either::Right(Either::Right(())) => return None,
+        let mut main = std::pin::pin!(main);
+        let mut termination = std::pin::pin!(crate::commands::termination());
+        let code = loop {
+            match select2(main.as_mut(), select2(termination.as_mut(), self.snapshotted())).await {
+                Either::Left(code) => break code,
+                Either::Right(Either::Left(code)) => return Some(code),
+                Either::Right(Either::Right(true)) => return None,
+                Either::Right(Either::Right(false)) => continue,
+            }
         };
-        if self.snapshotting.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(120), self.snapshotted()).await;
-            return None;
+        if self.is_snapshotting() {
+            let wait = async {
+                while !self.snapshotted().await {
+                    if !self.is_snapshotting() {
+                        return false;
+                    }
+                }
+                true
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(120), wait)
+                .await
+                .unwrap_or(false)
+            {
+                return None;
+            }
         }
         Some(code)
     }

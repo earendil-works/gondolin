@@ -416,12 +416,12 @@ async fn route(
                 let component = get_text(p, "component").unwrap_or("");
                 let message = get_text(p, "message").unwrap_or("").trim_end();
                 if component != "assets" {
-                    eprintln!("[{component}] {message}");
+                    say!("[{component}] {message}");
                 }
             }
         }
         "error" if log.load(Ordering::Relaxed) => {
-            eprintln!(
+            say!(
                 "[error] {}: {}",
                 get_text(p, "code").unwrap_or(""),
                 get_text(p, "message").unwrap_or("")

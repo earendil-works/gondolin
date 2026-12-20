@@ -11,7 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { VmCheckpoint } from "../src/checkpoint.ts";
 import { gondolinCacheDir } from "../src/cache.ts";
-import { parseDiskSizeToBytes } from "../src/vm/disk.ts";
+import {
+  inferDiskFormatFromPath,
+  parseDiskSizeToBytes,
+} from "../src/vm/disk.ts";
 import { VM } from "../src/vm/core.ts";
 import {
   nativeDaemonCommand,
@@ -65,6 +68,7 @@ import {
   connectToSession,
   findSession,
   gcSessions,
+  getSession,
   sessionSocketFeatures,
   listSessions,
 } from "../src/session-registry.ts";
@@ -121,35 +125,41 @@ function resolveSnapshotPath(args: { output?: string; name?: string }): string {
   return path.resolve(checkpointDir, `${stem}.qcow2`);
 }
 
+/** Device and inode of `file` (`dev:ino`), or null when it does not exist */
+function fileIdentity(file: string): string | null {
+  try {
+    const st = fs.statSync(file);
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Waits for a complete checkpoint at `checkpointPath` that is not the file
+ * that was there before the request (`before`, from {@link fileIdentity}):
+ * exports rename a new file over the path, so an older checkpoint left in
+ * place proves nothing.
+ */
 async function waitForCheckpointReady(
   checkpointPath: string,
+  before: string | null,
   timeoutMs = 2000,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-
-  while (Date.now() < deadline) {
-    try {
-      if (fs.existsSync(checkpointPath)) {
+  for (;;) {
+    const identity = fileIdentity(checkpointPath);
+    if (identity !== null && identity !== before) {
+      try {
         VmCheckpoint.load(checkpointPath);
         return true;
+      } catch {
+        // keep polling
       }
-    } catch {
-      // keep polling
     }
-
+    if (Date.now() >= deadline) return false;
     await delay(50);
   }
-
-  try {
-    if (fs.existsSync(checkpointPath)) {
-      VmCheckpoint.load(checkpointPath);
-      return true;
-    }
-  } catch {
-    // ignore
-  }
-
-  return false;
 }
 
 function resolveResumeCheckpoint(resume: string): string {
@@ -1944,6 +1954,9 @@ function serveUsage() {
   console.log(
     '  env: ["KEY=VALUE"] or { KEY: VALUE }             default env of every command',
   );
+  console.log(
+    '  tmpfs: { "/path": { size, mode } }                 guest tmpfs mounts ({}: none)',
+  );
   console.log("See docs/cli.md (gondolin serve).");
 }
 
@@ -2070,9 +2083,10 @@ function serveVmOptions(cfg: ServeConfig): Record<string, any> {
       throw new Error(`root disk does not exist: ${cfg.rootDisk.path}`);
     }
     sandbox.rootDiskPath = diskPath;
-    // like the static CLI and gondolind: from the extension when not given
+    // like the static CLI, gondolind and the SDK: from the extension
+    // (`.qcow2`, `.qcow`) when not given
     sandbox.rootDiskFormat =
-      cfg.rootDisk.format ?? (/\.qcow2$/i.test(diskPath) ? "qcow2" : "raw");
+      cfg.rootDisk.format ?? inferDiskFormatFromPath(diskPath);
     if (cfg.rootDisk.readOnly) sandbox.rootDiskReadOnly = true;
   }
   if (Object.keys(sandbox).length > 0) options.sandbox = sandbox;
@@ -2085,7 +2099,22 @@ function serveVmOptions(cfg: ServeConfig): Record<string, any> {
     options.rootfs = { ...(options.rootfs ?? {}), mode: cfg.rootfsMode };
   }
   if (cfg.cpus !== undefined) options.cpus = cfg.cpus;
-  if (cfg.memory !== undefined) options.memory = cfg.memory;
+  if (cfg.memory !== undefined) {
+    // the static CLI's bound (a VMM's memory in MiB fits 32 bits)
+    const m = /^([0-9]+)([kKmMgGtT]?)$/.exec(cfg.memory)!;
+    const unit = {
+      "": 2n ** 20n,
+      k: 2n ** 10n,
+      m: 2n ** 20n,
+      g: 2n ** 30n,
+      t: 2n ** 40n,
+    }[m[2]!.toLowerCase() as "" | "k" | "m" | "g" | "t"];
+    if ((BigInt(m[1]!) * unit + 2n ** 20n - 1n) / 2n ** 20n > 0xffffffffn) {
+      throw new Error(`invalid memory: ${JSON.stringify(cfg.memory)}`);
+    }
+    options.memory = cfg.memory;
+  }
+  if (cfg.tmpfs !== undefined) options.tmpfs = cfg.tmpfs;
   if (cfg.env.length > 0) {
     const env: Record<string, string> = { ...(options.env ?? {}) };
     for (const entry of cfg.env) {
@@ -2098,21 +2127,56 @@ function serveVmOptions(cfg: ServeConfig): Record<string, any> {
   return options;
 }
 
+/** The detached child's descriptor for the ready line's acknowledgement */
+const SERVE_DETACH_ACK_FD = 3;
+/** The detached child's private log until its handoff (without `--log`) */
+const SERVE_DETACH_LOG_FD = 4;
+
+/** Writes all of `data` to `fd`, also a non-blocking one; false on failure */
+function writeAllSync(fd: number, data: Buffer): boolean {
+  let offset = 0;
+  while (offset < data.length) {
+    try {
+      offset += fs.writeSync(fd, data, offset);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EAGAIN") return false;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  return true;
+}
+
 /**
  * `--detach`: serve again in a new session; returns once it is ready. The
- * child's messages go to `--log` (or a temporary file), not a pipe: it must
- * not fail writing them once this process is gone; when it fails to start
- * they are printed here.
+ * child's ready line is printed here, and only once that worked the child
+ * hears so (fd 3) and stays; otherwise it stops. Until then the child's
+ * messages go to `--log` or to a private temporary file (created
+ * exclusively, mode `0600`, removed as soon as the child has it; fd 4 in the
+ * child) and are printed here when it fails to start.
  */
 async function detachServe(args: ServeArgs, doc: string): Promise<number> {
   // a broken configuration fails here, not in the child
   parseServeConfig(doc);
   const { spawn } = await import("node:child_process");
-  const temporary = !args.log;
-  const logPath = args.log
-    ? path.resolve(args.log)
-    : path.join(os.tmpdir(), `gondolin-serve-${process.pid}.log`);
-  const logFd = fs.openSync(logPath, "a+");
+  const { randomBytes } = await import("node:crypto");
+  let logFd: number;
+  let temporary: string | null = null;
+  if (args.log) {
+    logFd = fs.openSync(path.resolve(args.log), "a+");
+  } else {
+    temporary = path.join(
+      os.tmpdir(),
+      `gondolin-serve-${process.pid}-${randomBytes(12).toString("hex")}.log`,
+    );
+    logFd = fs.openSync(
+      temporary,
+      fs.constants.O_RDWR |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        fs.constants.O_NOFOLLOW,
+      0o600,
+    );
+  }
   const start = fs.fstatSync(logFd).size;
   const childArgs = [
     ...process.execArgv,
@@ -2125,14 +2189,40 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
   if (args.stateFile) {
     childArgs.push("--state-file", path.resolve(args.stateFile));
   }
-  if (!temporary) childArgs.push("--log", logPath);
-  const child = spawn(process.execPath, childArgs, {
-    detached: true,
-    stdio: ["pipe", "pipe", logFd],
-  });
+  if (args.log) childArgs.push("--log", path.resolve(args.log));
+  let child: import("node:child_process").ChildProcess;
+  try {
+    // without --log the child's stderr is discarded after its handoff
+    // (Node cannot point fd 2 elsewhere); until then it logs to fd 4
+    child = spawn(process.execPath, childArgs, {
+      detached: true,
+      stdio: [
+        "pipe",
+        "pipe",
+        args.log ? logFd : "ignore",
+        "pipe",
+        ...(temporary ? [logFd] : []),
+      ],
+    });
+  } finally {
+    // read through logFd from here on; nobody else can open it
+    if (temporary) fs.rmSync(temporary, { force: true });
+  }
+  const ack = child.stdio[SERVE_DETACH_ACK_FD] as net.Socket;
+  ack.on("error", () => {});
   child.stdin!.on("error", () => {});
   child.stdout!.on("error", () => {});
   child.stdin!.end(doc);
+  const exited = new Promise<number>((resolve) => {
+    if (child.exitCode !== null) resolve(child.exitCode);
+    else child.on("exit", (c) => resolve(c ?? 1));
+  });
+  const printMessages = () => {
+    const size = fs.fstatSync(logFd).size;
+    const buf = Buffer.alloc(Math.max(0, size - start));
+    fs.readSync(logFd, buf, 0, buf.length, start);
+    writeAllSync(2, buf);
+  };
   const line = await new Promise<string | null>((resolve) => {
     let buffered = "";
     child.stdout!.setEncoding("utf8");
@@ -2145,25 +2235,36 @@ async function detachServe(args: ServeArgs, doc: string): Promise<number> {
     child.on("error", () => resolve(null));
   });
   if (line === null) {
-    const code = await new Promise<number>((resolve) => {
-      if (child.exitCode !== null) resolve(child.exitCode);
-      else child.on("exit", (c) => resolve(c ?? 1));
-    });
-    const size = fs.fstatSync(logFd).size;
-    const buf = Buffer.alloc(Math.max(0, size - start));
-    fs.readSync(logFd, buf, 0, buf.length, start);
-    process.stderr.write(buf);
+    ack.destroy();
+    const code = await exited;
+    printMessages();
     fs.closeSync(logFd);
-    if (temporary) fs.rmSync(logPath, { force: true });
     console.error("Error: serve failed to start");
     return code === 0 ? 1 : code;
   }
-  fs.closeSync(logFd);
-  // the child points its messages elsewhere after the handoff
-  if (temporary) fs.rmSync(logPath, { force: true });
   child.stdout!.destroy();
+  if (!writeAllSync(1, Buffer.from(`${line}\n`))) {
+    // the child hears nothing and stops
+    ack.destroy();
+    await exited;
+    fs.closeSync(logFd);
+    console.error("Error: cannot deliver the ready line; serve stopped");
+    return 1;
+  }
+  const acked = await new Promise<boolean>((resolve) => {
+    ack.end("1", () => resolve(true));
+    ack.once("error", () => resolve(false));
+  });
+  if (!acked) {
+    await exited;
+    printMessages();
+    fs.closeSync(logFd);
+    console.error("Error: serve went away after its ready line");
+    return 1;
+  }
+  fs.closeSync(logFd);
+  ack.destroy();
   child.unref();
-  process.stdout.write(`${line}\n`);
   return 0;
 }
 
@@ -2191,8 +2292,78 @@ function writeServeStateFile(file: string, line: string) {
   }
 }
 
+/**
+ * A detached child's stderr until its handoff: without `--log` its fd 2 is
+ * discarded, so what it says (also an uncaught error) goes to the private
+ * log the starting process reads (fd 4); the returned function ends that.
+ */
+function redirectDetachedChildStderr(): () => void {
+  const original = process.stderr.write.bind(process.stderr);
+  let logFd: number | null = SERVE_DETACH_LOG_FD;
+  process.stderr.write = ((
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding | ((err?: Error | null) => void),
+    cb?: (err?: Error | null) => void,
+  ) => {
+    if (logFd === null) return original(chunk, encoding as any, cb);
+    const done = typeof encoding === "function" ? encoding : cb;
+    const data =
+      typeof chunk === "string"
+        ? Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8")
+        : Buffer.from(chunk);
+    writeAllSync(logFd, data);
+    done?.();
+    return true;
+  }) as typeof process.stderr.write;
+  return () => {
+    if (logFd === null) return;
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      // already gone
+    }
+    logFd = null;
+  };
+}
+
+/** Waits for the starting process's acknowledgement of the ready line */
+async function readDetachAck(): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const ack = new net.Socket({
+      fd: SERVE_DETACH_ACK_FD,
+      readable: true,
+      writable: false,
+    });
+    const done = (acked: boolean) => {
+      ack.destroy();
+      resolve(acked);
+    };
+    ack.once("data", () => done(true));
+    ack.once("end", () => done(false));
+    ack.once("error", () => done(false));
+  });
+}
+
 async function runServe(argv: string[]) {
   const args = parseServeArgs(argv);
+  // a closed stdout or stderr (a parent that went away) must not end serve
+  // or keep its stop from syncing
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
+  let endChildLog: (() => void) | null = null;
+  if (args.detachedChild && !args.log) {
+    endChildLog = redirectDetachedChildStderr();
+  }
+  if (args.detachedChild) {
+    process.on("uncaughtException", (err) => {
+      try {
+        process.stderr.write(`Error: ${errorMessage(err)}\n`);
+      } catch {
+        // nowhere to say it
+      }
+      process.exit(1);
+    });
+  }
   const doc = await readServeConfig(args.config);
   if (args.detach && !args.printConfigure) {
     process.exit(await detachServe(args, doc));
@@ -2208,21 +2379,13 @@ async function runServe(argv: string[]) {
     }
     process.exit(0);
   }
-  // messages go to stderr, and to --log once a detached serve handed off
-  let logFile: string | null = null;
   const log = (message: string) => {
-    const text = `gondolin serve: ${message}\n`;
-    if (logFile) {
-      try {
-        fs.appendFileSync(logFile, text);
-      } catch {
-        // nowhere to say it
-      }
-    } else if (!args.detachedChild || !handedOff) {
-      process.stderr.write(text);
+    try {
+      process.stderr.write(`gondolin serve: ${message}\n`);
+    } catch {
+      // nowhere to say it
     }
   };
-  let handedOff = false;
   // a terminal or parent going away is no stop; only SIGTERM/SIGINT are
   // (the daemon runs in its own process group: group signals reach only us)
   process.on("SIGHUP", () => {});
@@ -2231,25 +2394,54 @@ async function runServe(argv: string[]) {
   let stopping = false;
   let line = "";
   const stateFile = args.stateFile ? path.resolve(args.stateFile) : null;
+  const end = async (code: number): Promise<never> => {
+    await vm.close().catch(() => {});
+    if (stateFile && line) removeOwnStateFile(stateFile, line);
+    process.exit(code);
+  };
   const finish = async (code: number, reason: string, sync: boolean) => {
     if (stopping) return;
     stopping = true;
     log(reason);
     if (sync && !(await syncServeGuest(vm, log))) code = 1;
-    await vm.close().catch(() => {});
-    if (stateFile && line) removeOwnStateFile(stateFile, line);
-    process.exit(code);
+    await end(code);
   };
+  // before the start: a stop at any time ends serve (a VM that stopped is
+  // never reported ready); a snapshot ends it once the checkpoint is
+  // written and its request answered
+  vm.onStop((event) => {
+    if (stopping) return;
+    stopping = true;
+    if (event.checkpoint) {
+      void event.checkpoint.then(
+        () => {
+          log("the session was snapshotted");
+          return end(0);
+        },
+        (err: unknown) => {
+          log(`the snapshot failed: ${errorMessage(err)}`);
+          return end(1);
+        },
+      );
+      return;
+    }
+    log(`the VM stopped: ${event.reason}`);
+    void end(1);
+  });
   process.on("SIGTERM", () => void finish(0, "stopping (signal 15)", true));
   process.on("SIGINT", () => void finish(0, "stopping (signal 2)", true));
   try {
     await vm.start();
   } catch (err) {
+    // a stop during the start ends serve on its own
+    if (stopping) return;
     stopping = true;
     await vm.close().catch(() => {});
     throw err;
   }
-  const session = await findSession(vm.id);
+  if (stopping) return;
+  const session = await getSession(vm.id);
+  if (stopping) return;
   if (!session?.alive || !session.socketPath) {
     // nobody could reach this VM: no service to report ready
     stopping = true;
@@ -2272,33 +2464,8 @@ async function runServe(argv: string[]) {
       throw new Error(`cannot write ${stateFile}: ${errorMessage(err)}`);
     }
   }
-  // the VM stopping on its own (guest poweroff, VMM crash, remote daemon
-  // gone) ends serve; a snapshot ends it once the checkpoint is written
-  vm.onStop((event) => {
-    if (stopping) return;
-    if (event.checkpoint) {
-      stopping = true;
-      void event.checkpoint.then(
-        async () => {
-          log("the session was snapshotted");
-          await vm.close().catch(() => {});
-          if (stateFile && line) removeOwnStateFile(stateFile, line);
-          process.exit(0);
-        },
-        async (err: unknown) => {
-          log(`the snapshot failed: ${errorMessage(err)}`);
-          await vm.close().catch(() => {});
-          if (stateFile && line) removeOwnStateFile(stateFile, line);
-          process.exit(1);
-        },
-      );
-      return;
-    }
-    void finish(1, `the VM stopped: ${event.reason}`, false);
-  });
 
   // the handoff: whoever started serve gets the ready line, or serve stops
-  process.stdout.on("error", () => {});
   const delivered = await new Promise<boolean>((resolve) => {
     process.stdout.write(`${line}\n`, (err) => resolve(!err));
   });
@@ -2306,10 +2473,18 @@ async function runServe(argv: string[]) {
     await finish(1, "cannot deliver the ready line; stopping", false);
     return;
   }
-  handedOff = true;
   if (args.detachedChild) {
+    // the starting process forwards the line, then says so
+    if (!(await readDetachAck())) {
+      await finish(
+        1,
+        "the starting process did not take the ready line; stopping",
+        false,
+      );
+      return;
+    }
     process.stdin.destroy();
-    logFile = args.log ?? null;
+    endChildLog?.();
   }
   log(`session ${vm.id} running`);
 }
@@ -3259,6 +3434,8 @@ async function runSnapshot(argv: string[]) {
 
   const snapshotPath = resolveSnapshotPath(args);
   const requestId = 1;
+  // only a new checkpoint counts when the answer is missing
+  const before = fileIdentity(snapshotPath);
 
   let done = false;
   let resolveDone!: (message: SnapshotResponseMessage) => void;
@@ -3296,7 +3473,7 @@ async function runSnapshot(argv: string[]) {
       if (done) return;
 
       void (async () => {
-        const ready = await waitForCheckpointReady(snapshotPath);
+        const ready = await waitForCheckpointReady(snapshotPath, before);
         if (done) return;
 
         if (ready) {

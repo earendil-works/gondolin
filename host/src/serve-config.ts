@@ -7,6 +7,8 @@
 import fs from "node:fs";
 import net from "node:net";
 
+import type { GuestTmpfsMounts } from "./sandbox/tmpfs.ts";
+
 /** A host directory mounted into the guest */
 export type ServeMount = {
   /** host directory */
@@ -49,6 +51,8 @@ export type ServeConfig = {
   disableWebSockets: boolean;
   /** default environment of every command (`KEY=VALUE`) */
   env: string[];
+  /** guest tmpfs mounts replacing the image's set (`{}`: none; absent: the image's) */
+  tmpfs?: GuestTmpfsMounts;
   /** session label shown by `gondolin list` */
   label?: string;
 };
@@ -137,6 +141,77 @@ function envList(v: unknown, path: string): string[] {
   return list;
 }
 
+/**
+ * `tmpfs`: `{ "/guest/path": { size, mode } }` (as `VMOptions.tmpfs`; `{}`:
+ * no tmpfs, the scratch paths stay on the root disk)
+ */
+function tmpfsMounts(v: unknown): GuestTmpfsMounts {
+  if (!isObject(v)) throw invalid("tmpfs", "must be an object");
+  const out: GuestTmpfsMounts = {};
+  for (const [guestPath, options] of Object.entries(v)) {
+    const at = `tmpfs.${guestPath}`;
+    const segments = guestPath.slice(1).split("/");
+    const normalized =
+      guestPath.length > 1 &&
+      guestPath.startsWith("/") &&
+      !guestPath.endsWith("/") &&
+      segments.every((s) => s !== "" && s !== "." && s !== "..");
+    if (!normalized) {
+      throw invalid(
+        at,
+        "must be an absolute, normalized guest path other than /",
+      );
+    }
+    if (/[\s,:"'\\*?[\]\0]/.test(guestPath)) {
+      throw invalid(
+        at,
+        "has characters /init cannot pass (whitespace , : quotes \\ or glob characters)",
+      );
+    }
+    if (
+      ["/proc", "/sys", "/dev", "/run"].some(
+        (r) => guestPath === r || guestPath.startsWith(`${r}/`),
+      )
+    ) {
+      throw invalid(at, "is a reserved path");
+    }
+    const mount: { size?: string; mode?: string } = {};
+    if (options !== null && options !== undefined) {
+      for (const [key, value] of entries(options, at, ["size", "mode"])) {
+        if (key === "size") {
+          let sizeText: string;
+          if (typeof value === "number") {
+            if (!Number.isSafeInteger(value) || value <= 0) {
+              throw invalid(`${at}.size`, "must be a positive size");
+            }
+            sizeText = String(value);
+          } else {
+            sizeText = text(value, `${at}.size`);
+          }
+          if (
+            !/^[0-9]+[kKmMgG%]?$/.test(sizeText) ||
+            /^0+\D?$/.test(sizeText)
+          ) {
+            throw invalid(
+              `${at}.size`,
+              "must be bytes, a k/m/g suffixed size or a percentage (512m, 25%)",
+            );
+          }
+          mount.size = sizeText;
+        } else {
+          const mode = text(value, `${at}.mode`);
+          if (!/^[0-7]{3,4}$/.test(mode)) {
+            throw invalid(`${at}.mode`, "must be an octal string such as 1777");
+          }
+          mount.mode = mode;
+        }
+      }
+    }
+    out[guestPath] = mount;
+  }
+  return out;
+}
+
 function parseSecret(
   name: string,
   v: unknown,
@@ -214,6 +289,7 @@ export function parseServeConfig(
     "memoryMounts",
     "network",
     "env",
+    "tmpfs",
     "label",
   ];
   for (const [key, v] of entries(parsed, "config", top)) {
@@ -350,6 +426,9 @@ export function parseServeConfig(
       }
       case "env":
         cfg.env = envList(v, key);
+        break;
+      case "tmpfs":
+        cfg.tmpfs = tmpfsMounts(v);
         break;
       default:
         cfg.label = text(v, key);

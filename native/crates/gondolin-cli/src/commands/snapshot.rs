@@ -31,6 +31,9 @@ async fn snapshot(args: &crate::args::SnapshotArgs) -> Result<(), String> {
     };
     let path = checkpoint::snapshot_path(args.output.as_deref(), args.name.as_deref())?;
     let path_str = path.display().to_string();
+    // a checkpoint already at the path proves nothing: only a new file
+    // (exports rename theirs over it) counts when the answer is missing
+    let before = file_identity(&path);
     let mut client = IpcClient::connect(&session.info.socket_path).await?;
     client
         .send(&gondolin_wire::value!({ "type": "snapshot", "id": REQUEST_ID, "path": path_str }))
@@ -59,7 +62,7 @@ async fn snapshot(args: &crate::args::SnapshotArgs) -> Result<(), String> {
             Ok(Some(ServerMessage::Output { .. })) => {}
             Ok(None) | Err(_) => {
                 // the session may close before the response arrives
-                if wait_ready(&path).await {
+                if wait_ready(&path, before).await {
                     break path_str.clone();
                 }
                 return Err("session connection closed".into());
@@ -82,11 +85,19 @@ async fn snapshot(args: &crate::args::SnapshotArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// `waitForCheckpointReady`
-async fn wait_ready(path: &std::path::Path) -> bool {
+/// Device and inode of `path`, if it exists.
+fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// `waitForCheckpointReady`: a complete checkpoint that is not the file
+/// that was there before the request (`before`).
+async fn wait_ready(path: &std::path::Path, before: Option<(u64, u64)>) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if path.exists() && checkpoint::read_trailer(path).is_ok() {
+        let identity = file_identity(path);
+        if identity.is_some() && identity != before && checkpoint::read_trailer(path).is_ok() {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {

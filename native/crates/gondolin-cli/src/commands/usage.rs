@@ -191,4 +191,5 @@ Configuration (every key optional):
   network: { enabled, allowedHosts, secrets: { NAME: { hosts, value|fromEnv|fromFile } },
              secretMarkerEnv, dns, dnsTrustedServers, disableWebSockets }
   env: [\"KEY=VALUE\"] or { KEY: VALUE }             default env of every command
+  tmpfs: { \"/path\": { size, mode } }                 guest tmpfs mounts ({}: none)
 See docs/cli.md (gondolin serve).";

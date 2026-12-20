@@ -19,6 +19,9 @@ use crate::session::Session;
 
 /// Hidden flag of the process `--detach` starts (stdio already redirected).
 const DETACHED_CHILD_FLAG: &str = "--detached-child";
+/// The detached child's descriptor on which `detach` acknowledges the ready
+/// line (one byte once forwarded; closed unanswered when it could not be)
+const DETACH_ACK_FD: i32 = 3;
 /// Time the guest gets to flush its disks at a stop, in `ms`
 const STOP_SYNC_TIMEOUT_MS: u64 = 10_000;
 /// Time serve waits for a snapshot request to be answered, in `s`
@@ -157,6 +160,76 @@ fn env_list(v: &Json, path: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// `tmpfs`: `{ "/guest/path": { "size": ..., "mode": ... }, ... }` (as
+/// `VMOptions.tmpfs`; `{}`: no tmpfs, the scratch paths stay on the root
+/// disk). Paths end up on the kernel command line, split by `/init`.
+fn tmpfs_list(v: &Json) -> Result<Vec<crate::args::TmpfsSpec>, String> {
+    let map = v.as_map().ok_or_else(|| invalid("tmpfs", "must be an object"))?;
+    let mut out: Vec<crate::args::TmpfsSpec> = Vec::new();
+    for (k, options) in map {
+        let path = k.as_text().ok_or_else(|| invalid("tmpfs", "has a non-text key"))?;
+        let at = format!("tmpfs.{path}");
+        let normalized = path.len() > 1
+            && path.starts_with('/')
+            && !path.ends_with('/')
+            && path[1..].split('/').all(|s| !s.is_empty() && s != "." && s != "..");
+        if !normalized {
+            return Err(invalid(&at, "must be an absolute, normalized guest path other than /"));
+        }
+        if path.chars().any(|c| c.is_whitespace() || ",:\"'\\*?[]\0".contains(c)) {
+            return Err(invalid(
+                &at,
+                "has characters /init cannot pass (whitespace , : quotes \\ or glob characters)",
+            ));
+        }
+        if ["/proc", "/sys", "/dev", "/run"]
+            .iter()
+            .any(|r| path == *r || path.starts_with(&format!("{r}/")))
+        {
+            return Err(invalid(&at, "is a reserved path"));
+        }
+        let mut spec = crate::args::TmpfsSpec { path: path.to_string(), size: None, mode: None };
+        if !options.is_null() {
+            for (key, value) in map_entries(options, &at, &["size", "mode"])? {
+                if key == "size" {
+                    let size = match value.as_integer() {
+                        Some(n) if n > 0 && n < (1i128 << 53) => n.to_string(),
+                        Some(_) => {
+                            return Err(invalid(&format!("{at}.size"), "must be a positive size"));
+                        }
+                        None => text(value, &format!("{at}.size"))?,
+                    };
+                    let digits = size.trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G', '%']);
+                    let ok = !digits.is_empty()
+                        && size.len() - digits.len() <= 1
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                        && digits.bytes().any(|b| b != b'0');
+                    if !ok {
+                        return Err(invalid(
+                            &format!("{at}.size"),
+                            "must be bytes, a k/m/g suffixed size or a percentage (512m, 25%)",
+                        ));
+                    }
+                    spec.size = Some(size);
+                } else {
+                    let mode = text(value, &format!("{at}.mode"))?;
+                    if !(3..=4).contains(&mode.len())
+                        || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    {
+                        return Err(invalid(
+                            &format!("{at}.mode"),
+                            "must be an octal string such as 1777",
+                        ));
+                    }
+                    spec.mode = Some(mode);
+                }
+            }
+        }
+        out.push(spec);
+    }
+    Ok(out)
+}
+
 /// Parses the configuration document; `host_env` resolves `fromEnv` secrets.
 pub fn parse_config(
     text_doc: &str,
@@ -177,6 +250,7 @@ pub fn parse_config(
         "memoryMounts",
         "network",
         "env",
+        "tmpfs",
         "label",
     ];
     for (key, v) in map_entries(&doc, "config", &top)? {
@@ -184,7 +258,11 @@ pub fn parse_config(
             "image" => c.image = Some(text(v, key)?),
             "vmm" => c.vmm = Some(one_of(v, key, &["qemu", "krun", "firecracker"])?),
             "cpus" => {
-                let n = v.as_integer().filter(|n| (1..=255).contains(n));
+                // 2.0 is 2 (as JavaScript reads JSON numbers)
+                let n = v
+                    .as_integer()
+                    .or_else(|| v.as_float().filter(|f| f.fract() == 0.0).map(|f| f as i128))
+                    .filter(|n| (1..=255).contains(n));
                 c.cpus =
                     Some(n.ok_or_else(|| invalid(key, "must be a whole number from 1 to 255"))?
                         as u32);
@@ -257,6 +335,7 @@ pub fn parse_config(
             "memoryMounts" => c.memory_mounts = texts(v, key)?,
             "network" => parse_network(v, c, host_env)?,
             "env" => c.guest_env = env_list(v, key)?,
+            "tmpfs" => c.tmpfs = Some(tmpfs_list(v)?),
             _ => cfg.label = Some(text(v, key)?),
         }
     }
@@ -513,12 +592,34 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
         return 1;
     }
     if args.detached_child {
-        // the starting process has the line and stopped listening
+        // the starting process forwards the line, then says so on fd 3
+        // (closed unanswered: it could not, or it is gone)
+        let acked = tokio::task::spawn_blocking(|| {
+            use std::os::fd::FromRawFd;
+            // SAFETY: fd 3 is the acknowledgement pipe `detach` gave this
+            // process; nothing else owns it.
+            let mut ack = unsafe { std::fs::File::from_raw_fd(DETACH_ACK_FD) };
+            let mut byte = [0u8; 1];
+            matches!(ack.read(&mut byte), Ok(1))
+        });
+        let acked = match select2(acked, stop.recv()).await {
+            Either::Left(acked) => acked.unwrap_or(false),
+            Either::Right(_) => false,
+        };
+        if !acked {
+            render_error("the starting process did not take the ready line; stopping");
+            session.close().await;
+            if let Some(path) = &state_file {
+                remove_state_file(path, &line);
+            }
+            return 1;
+        }
+        // it has the line and stopped listening
         redirect_fd(0, None);
         redirect_fd(1, None);
         redirect_fd(2, args.log.as_deref());
     }
-    eprintln!("gondolin serve: session {} running", session.id);
+    say!("gondolin serve: session {} running", session.id);
 
     let mut state = session.vm.engine.state();
     let stopped = async {
@@ -531,19 +632,33 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
             }
         }
     };
-    let code = match select2(stopped, select2(stop.recv(), session.snapshotted())).await {
-        // a snapshot stops the VM before it writes the disk: wait for it
-        Either::Left(_) | Either::Right(Either::Right(())) if session.is_snapshotting() => {
-            wait_snapshot(&session).await
-        }
-        Either::Right(Either::Right(())) => wait_snapshot(&session).await,
-        Either::Left(exit) => {
-            eprintln!("gondolin serve: the VM stopped: {exit}");
-            1
-        }
-        Either::Right(Either::Left(sig)) => {
-            eprintln!("gondolin serve: stopping (signal {sig})");
-            if sync_guest(&session).await { 0 } else { 1 }
+    let mut stopped = std::pin::pin!(stopped);
+    let code = loop {
+        match select2(stopped.as_mut(), select2(stop.recv(), session.snapshotted())).await {
+            // a snapshot stops the VM before it writes the disk: wait for it
+            Either::Left(_) if session.is_snapshotting() => {
+                break wait_snapshot(&session, &mut stop).await;
+            }
+            Either::Left(exit) => {
+                say!("gondolin serve: the VM stopped: {exit}");
+                break 1;
+            }
+            Either::Right(Either::Right(true)) => {
+                say!("gondolin serve: the session was snapshotted");
+                break 0;
+            }
+            // refused before the VM stopped (else the stop ends serve next)
+            Either::Right(Either::Right(false)) => {
+                say!("gondolin serve: a snapshot failed");
+            }
+            Either::Right(Either::Left(sig)) if session.is_snapshotting() => {
+                say!("gondolin serve: stopping once the snapshot is answered (signal {sig})");
+                break wait_snapshot(&session, &mut stop).await;
+            }
+            Either::Right(Either::Left(sig)) => {
+                say!("gondolin serve: stopping (signal {sig})");
+                break if sync_guest(&session).await { 0 } else { 1 };
+            }
         }
     };
     session.close().await;
@@ -553,16 +668,31 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
     code
 }
 
-/// Waits (bounded) for a snapshot request to be answered; serve then exits
-/// 0 like after a stop (the snapshot holds the disk).
-async fn wait_snapshot(session: &Session) -> i32 {
-    match tokio::time::timeout(SNAPSHOT_TIMEOUT, session.snapshotted()).await {
-        Ok(()) => {
-            eprintln!("gondolin serve: the session was snapshotted");
+/// Waits (bounded) for the snapshot being served to be answered: 0 when it
+/// was written (it holds the disk), 1 when it failed. Signals meanwhile do
+/// not cut it short (the export may be moving the disk).
+async fn wait_snapshot(session: &Session, stop: &mut crate::signals::Receiver) -> i32 {
+    let wait = async {
+        loop {
+            match select2(session.snapshotted(), stop.recv()).await {
+                Either::Left(ok) => return ok,
+                Either::Right(sig) => {
+                    say!("gondolin serve: signal {sig}: waiting for the snapshot to be answered");
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(SNAPSHOT_TIMEOUT, wait).await {
+        Ok(true) => {
+            say!("gondolin serve: the session was snapshotted");
             0
         }
+        Ok(false) => {
+            say!("gondolin serve: the snapshot failed");
+            1
+        }
         Err(_) => {
-            eprintln!("gondolin serve: the snapshot did not finish");
+            say!("gondolin serve: the snapshot did not finish");
             1
         }
     }
@@ -577,7 +707,7 @@ async fn sync_guest(session: &Session) -> bool {
     match tokio::time::timeout(std::time::Duration::from_millis(STOP_SYNC_TIMEOUT_MS), run).await {
         Ok(Ok(r)) if r.exit_code == 0 => true,
         Ok(Ok(r)) => {
-            eprintln!(
+            say!(
                 "gondolin serve: guest sync exited with {}: {}",
                 r.exit_code,
                 String::from_utf8_lossy(&r.stderr).trim()
@@ -585,11 +715,11 @@ async fn sync_guest(session: &Session) -> bool {
             false
         }
         Ok(Err(e)) => {
-            eprintln!("gondolin serve: guest sync failed: {e}");
+            say!("gondolin serve: guest sync failed: {e}");
             false
         }
         Err(_) => {
-            eprintln!("gondolin serve: guest sync timed out");
+            say!("gondolin serve: guest sync timed out");
             false
         }
     }
@@ -597,11 +727,13 @@ async fn sync_guest(session: &Session) -> bool {
 
 /// `--detach`: runs serve again in a new session (no controlling terminal,
 /// its own process group), hands it the configuration and returns once it
-/// printed its ready line (printed here too). The child's messages go to
-/// `--log` (or to a temporary file); when it fails to start they are
-/// printed here.
+/// is ready: its ready line is printed here, and only once that worked the
+/// child hears so (fd 3) and stays; otherwise it stops. Until then the
+/// child's messages go to `--log` or to a private temporary file (created
+/// exclusively, removed as soon as the child has it) and are printed here
+/// when it fails to start.
 fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
-    use std::io::Seek;
+    use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     // a broken configuration fails here, not in the child
@@ -618,28 +750,53 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
     };
     // a file, not a pipe: the child must not fail writing its messages
     // when this process is gone
-    let (log_path, temporary) = match &args.log {
-        Some(log) => (std::path::absolute(log).unwrap_or_else(|_| PathBuf::from(log)), false),
-        None => {
-            (std::env::temp_dir().join(format!("gondolin-serve-{}.log", std::process::id())), true)
+    let temporary = args.log.is_none();
+    let opened = match &args.log {
+        Some(log) => {
+            let path = std::path::absolute(log).unwrap_or_else(|_| PathBuf::from(log));
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(&path)
+                .map(|f| (path, f))
+        }
+        None => create_temporary_log(),
+    };
+    let (log_path, mut log) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            render_error(&format!("cannot open the log: {e}"));
+            return 1;
         }
     };
-    let mut log =
-        match std::fs::OpenOptions::new().create(true).append(true).read(true).open(&log_path) {
-            Ok(f) => f,
-            Err(e) => {
-                render_error(&format!("cannot open {}: {e}", log_path.display()));
-                return 1;
-            }
-        };
-    let start = log.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
+    let start = log.metadata().map(|m| m.len()).unwrap_or(0);
     let child_log = match log.try_clone() {
         Ok(f) => f,
         Err(e) => {
+            if temporary {
+                let _ = std::fs::remove_file(&log_path);
+            }
             render_error(&format!("cannot open {}: {e}", log_path.display()));
             return 1;
         }
     };
+    // the acknowledgement pipe: the child reads fd 3
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe(2) fills two descriptors this process then owns; both are
+    // close-on-exec, the child gets its end through dup2 below.
+    let piped = unsafe {
+        libc::pipe(fds.as_mut_ptr()) == 0
+            && libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+    };
+    if !piped {
+        render_error(&format!("cannot start serve: {}", std::io::Error::last_os_error()));
+        return 1;
+    }
+    // SAFETY: both descriptors were just created and are owned here.
+    let (ack_read, mut ack_write) =
+        unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
     let mut cmd = Command::new(exe);
     cmd.arg("serve").arg("--config").arg("-").arg(DETACHED_CHILD_FLAG);
     if let Some(state) = &args.state_file {
@@ -650,16 +807,24 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
         cmd.arg("--log").arg(&log_path);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(child_log));
-    // SAFETY: setsid is async-signal-safe and only affects the child.
+    let ack_fd = ack_read.into_raw_fd();
+    // SAFETY: setsid and dup2 are async-signal-safe and only affect the child.
     unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || libc::dup2(ack_fd, DETACH_ACK_FD) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let mut child = match cmd.spawn() {
+    let spawned = cmd.spawn();
+    // SAFETY: the read end was only lent to the child.
+    drop(unsafe { std::fs::File::from_raw_fd(ack_fd) });
+    if temporary {
+        // read through `log` from here on; nobody else can open it
+        let _ = std::fs::remove_file(&log_path);
+    }
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             render_error(&format!("cannot start serve: {e}"));
@@ -679,25 +844,65 @@ fn detach(args: &ServeArgs, text_doc: &str) -> i32 {
             line.push(byte[0]);
         }
     }
-    if line.is_empty() {
-        let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    let print_messages = |log: &mut std::fs::File| {
+        use std::io::Seek;
         let mut messages = String::new();
         if log.seek(std::io::SeekFrom::Start(start)).is_ok() {
             let _ = log.read_to_string(&mut messages);
         }
         let _ = std::io::stderr().write_all(messages.as_bytes());
-        if temporary {
-            let _ = std::fs::remove_file(&log_path);
-        }
+    };
+    if line.is_empty() {
+        drop(ack_write);
+        let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        print_messages(&mut log);
         render_error("serve failed to start");
         return if status == 0 { 1 } else { status };
     }
-    if temporary {
-        // the child points its messages elsewhere after the handoff
-        let _ = std::fs::remove_file(&log_path);
+    let forwarded = {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&line).and_then(|()| out.write_all(b"\n")).and_then(|()| out.flush())
+    };
+    if let Err(e) = forwarded {
+        // the child hears nothing and stops
+        drop(ack_write);
+        let _ = child.wait();
+        render_error(&format!("cannot deliver the ready line ({e}); serve stopped"));
+        return 1;
     }
-    println!("{}", String::from_utf8_lossy(&line));
+    if let Err(e) = ack_write.write_all(b"1") {
+        let _ = child.wait();
+        print_messages(&mut log);
+        render_error(&format!("serve went away after its ready line ({e})"));
+        return 1;
+    }
     0
+}
+
+/// Creates a private temporary file for a detached child's messages:
+/// exclusively (an existing file or symlink of that name is refused), mode
+/// `0600`, an unpredictable name.
+fn create_temporary_log() -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
+    let mut last = None;
+    for _ in 0..16 {
+        let id = crate::util::uuid_v4();
+        let path = dir.join(format!("gondolin-serve-{}-{id}.log", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free name")))
 }
 
 #[cfg(test)]
@@ -764,6 +969,37 @@ mod tests {
         assert_eq!(c.secrets[0].value, "t0k");
         assert_eq!(c.secrets[1].name, "OTHER");
         assert_eq!(c.guest_env, vec!["FOO=bar"]);
+    }
+
+    /// `tmpfs` as `VMOptions.tmpfs`: the kernel argument `buildTmpfsAppend`
+    /// builds (sorted), `none` for `{}`, and absent when not given.
+    #[test]
+    fn tmpfs() {
+        let append = |doc: &str| {
+            let cfg = parse_config(doc, &no_env).unwrap();
+            cfg.common.tmpfs.as_deref().map(crate::args::tmpfs_append)
+        };
+        assert_eq!(append("{}"), None);
+        assert_eq!(append(r#"{ "tmpfs": {} }"#).as_deref(), Some("gondolin.tmpfs=none"));
+        assert_eq!(
+            append(r#"{ "tmpfs": { "/var/log": { "size": 1048576 }, "/tmp": { "mode": "1777", "size": "25%" } } }"#)
+                .as_deref(),
+            Some("gondolin.tmpfs=/tmp:size=25%:mode=1777,/var/log:size=1048576")
+        );
+        let err = |doc: &str| parse_config(doc, &no_env).unwrap_err();
+        assert!(err(r#"{ "tmpfs": { "/tmp/": {} } }"#).contains("normalized"));
+        assert!(err(r#"{ "tmpfs": { "/a/../b": {} } }"#).contains("normalized"));
+        assert!(err(r#"{ "tmpfs": { "/a b": {} } }"#).contains("cannot pass"));
+        assert!(err(r#"{ "tmpfs": { "/proc": {} } }"#).contains("reserved"));
+        assert!(err(r#"{ "tmpfs": { "/tmp": { "size": -1 } } }"#).contains("positive"));
+        assert!(err(r#"{ "tmpfs": { "/tmp": { "size": "12x" } } }"#).contains("k/m/g"));
+        assert!(err(r#"{ "tmpfs": { "/tmp": { "mode": "999" } } }"#).contains("octal"));
+    }
+
+    #[test]
+    fn whole_float_cpus_are_whole() {
+        assert_eq!(parse_config(r#"{ "cpus": 2.0 }"#, &no_env).unwrap().common.cpus, Some(2));
+        assert!(parse_config(r#"{ "cpus": 2.5 }"#, &no_env).is_err());
     }
 
     #[test]

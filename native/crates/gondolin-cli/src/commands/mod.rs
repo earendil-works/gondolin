@@ -35,7 +35,7 @@ pub fn parse_failure(err: ParseError, usage: &str) -> i32 {
 
 /// `renderCliError`
 pub fn render_error(err: &str) {
-    eprintln!("Error: {err}");
+    say!("Error: {err}");
 }
 
 /// Host environment lookup for parsers.

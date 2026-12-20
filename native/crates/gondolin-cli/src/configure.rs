@@ -152,8 +152,8 @@ pub async fn resolve_image(selector: Option<&str>) -> Result<ResolvedImage, Stri
 
 fn progress_printer() -> impl Fn(ProgressEvent) + Send + Sync {
     move |event| match event {
-        ProgressEvent::DownloadStart { label, .. } => eprintln!("Downloading {label}..."),
-        ProgressEvent::DownloadDone { label, .. } => eprintln!("Downloaded {label}"),
+        ProgressEvent::DownloadStart { label, .. } => say!("Downloading {label}..."),
+        ProgressEvent::DownloadDone { label, .. } => say!("Downloaded {label}"),
         _ => {}
     }
 }
@@ -412,7 +412,13 @@ pub fn prepare_with_image(
     let vm = VmConfig {
         vmm: Some(vmm.clone()),
         krun_runner_path: krun.then(|| detected_runner.unwrap_or_else(krun_runner_path)),
-        firecracker_path: if firecracker { env_opt("GONDOLIN_FIRECRACKER") } else { None },
+        // as the SDK sends it (the daemon's default is the same)
+        firecracker_path: firecracker.then(|| {
+            env_opt("GONDOLIN_FIRECRACKER")
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "firecracker".into())
+        }),
         // true: Nitro Sandbox, false: KVM, None: daemon picks (Nitro when ready)
         nitro: if firecracker { nitro_from_env(&env_opt)? } else { None },
         qemu_path: if krun || firecracker { String::new() } else { qemu_path },
@@ -428,7 +434,7 @@ pub fn prepare_with_image(
         cpu: if krun || firecracker { None } else { env_opt("GONDOLIN_CPU") },
         console: None,
         append: None,
-        append_extra: Vec::new(),
+        append_extra: common.tmpfs.as_deref().map(crate::args::tmpfs_append).into_iter().collect(),
         mac: Some(DEFAULT_MAC.into()),
         auto_restart: false,
         idle_pause_ms: (!krun && !firecracker && cfg!(target_os = "macos"))

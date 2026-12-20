@@ -5,6 +5,15 @@
 //! Multi-call: invoked as `gondolind*` (or `gondolin daemon ...`) the binary
 //! is the daemon speaking the controller protocol on stdio.
 
+/// `eprintln!` that never panics: a closed stderr (a parent that went away)
+/// must not end a command, least of all serve's stop.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod args;
 pub mod checkpoint;
 pub mod commands;
