@@ -457,6 +457,10 @@ pub fn guest_deadline_message(secs: u64) -> String {
     )
 }
 
+/// Longest `virtio_mmio.device=<size>@<address>:<irq>` argument Firecracker
+/// adds per device on x86_64, with its space, in `bytes`
+const MMIO_ARG_BYTES: usize = 48;
+
 /// The Firecracker configuration file for `vm` (after `rootdisk::prepare_raw`).
 pub fn config(vm: &VmConfig, args: &ConfigArgs<'_>) -> Result<Value, String> {
     validate(vm)?;
@@ -467,6 +471,11 @@ pub fn config(vm: &VmConfig, args: &ConfigArgs<'_>) -> Result<Value, String> {
         boot_args.push(' ');
         boot_args.push_str(OVERLAY_APPEND);
     }
+    // the line as the kernel gets it; on x86_64 Firecracker adds a
+    // `virtio_mmio.device=…` argument per device (root disk, NIC, vsock)
+    let devices = vm.root_disk.is_some() as usize + args.tap.is_some() as usize + 1;
+    let reserve = if cfg!(target_arch = "x86_64") { devices * MMIO_ARG_BYTES } else { 0 };
+    crate::bootcfg::check_cmdline(&boot_args, reserve)?;
     let mut boot = gondolin_wire::value!({
         "kernel_image_path": vm.kernel_path.clone(),
         "boot_args": boot_args,
@@ -970,6 +979,23 @@ mod tests {
             snapshot["boot-source"]["boot_args"].as_str(),
             Some("console=ttyS0 initramfs_async=1 gondolin.vsock gondolin.overlay")
         );
+    }
+
+    /// The whole line is checked, with what Firecracker adds (the vsock and
+    /// overlay markers here, MMIO device arguments on x86_64), on every
+    /// path (`jailed` builds its configuration here too).
+    #[test]
+    fn the_whole_command_line_is_checked() {
+        let uds = PathBuf::from("/s/v.sock");
+        let mut vm = vm();
+        vm.root_disk.as_mut().unwrap().snapshot = true;
+        let added = format!(" {VSOCK_APPEND} {OVERLAY_APPEND}").len();
+        let reserve = if cfg!(target_arch = "x86_64") { 3 * MMIO_ARG_BYTES } else { 0 };
+        let fits = "x".repeat(crate::bootcfg::MAX_KERNEL_CMDLINE - added - reserve);
+        assert!(config(&vm, &ConfigArgs { append: &fits, ..args(&uds) }).is_ok());
+        let long = format!("{fits}y");
+        let err = config(&vm, &ConfigArgs { append: &long, ..args(&uds) }).unwrap_err();
+        assert!(err.contains("command line"), "{err}");
     }
 
     #[test]

@@ -1513,13 +1513,19 @@ impl Session {
         // init (older images ignore it) and, for a read-only view (the root's
         // device takes the journal replay), `ro`; checked against the
         // kernel's limit (a cut line would silently drop arguments)
+        let krun = qemu::is_krun(&cfg.vm);
         let guest_append = |append: &str| -> Result<String, StartError> {
             let append = match &rt.virtiofs {
                 Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),
                 None => append.to_string(),
             };
-            let append = if root_ro { bootcfg::with_root_ro(&append) } else { append };
-            bootcfg::check_cmdline(&append).map_err(StartError::Fatal)?;
+            let append = if root_ro {
+                bootcfg::with_root_ro(&append).map_err(StartError::Fatal)?
+            } else {
+                append
+            };
+            let reserve = if krun { bootcfg::KRUN_CMDLINE_RESERVE } else { 0 };
+            bootcfg::check_cmdline(&append, reserve).map_err(StartError::Fatal)?;
             Ok(append)
         };
         let mut spawn_extra = crate::vmm::SpawnExtra::default();
@@ -1561,10 +1567,8 @@ impl Session {
             let config = crate::firecracker::config(
                 &cfg.vm,
                 &crate::firecracker::ConfigArgs {
-                    append: {
-                        bootcfg::check_cmdline(&self.vm.append).map_err(StartError::Fatal)?;
-                        &self.vm.append
-                    },
+                    // checked whole, with what Firecracker adds, by `config`
+                    append: &self.vm.append,
                     vsock_uds: &uds,
                     tap: tap.as_deref(),
                     mac: &mac,

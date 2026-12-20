@@ -1200,6 +1200,45 @@ async fn a_failed_spawn_is_reported_to_every_client() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Command lines are checked as the VMM's kernel gets them: on krun with
+/// room for what libkrun appends, so a line QEMU would take is refused
+/// there before the runner is started.
+#[tokio::test]
+async fn krun_command_lines_leave_room_for_libkrun() {
+    let dir = std::env::temp_dir().join(format!("gondolind-krun-cmdline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // binaries that answer --version and exit
+    let qemu = dir.join("qemu-system-x86_64");
+    std::fs::copy("/usr/bin/true", &qemu).unwrap();
+    let runner = dir.join("gondolin-krun-runner");
+    std::fs::copy("/usr/bin/true", &runner).unwrap();
+    let run = |vmm: Option<&str>| {
+        let vm = VmConfig {
+            vmm: vmm.map(str::to_string),
+            krun_runner_path: Some(runner.display().to_string()),
+            qemu_path: qemu.display().to_string(),
+            append: Some(format!("console=hvc0 x={}", "y".repeat(2010))),
+            ..test_vm()
+        };
+        let mut h = Harness::with_vm(Limits::default(), vm);
+        h.msg("start", 1, Value::Map(vec![]));
+        h.controller_frames();
+        h.open(1);
+        h.s.start_vm();
+        h.controller_frames()
+            .iter()
+            .filter(|f| f.t == "client_error")
+            .map(|f| Fields::of(&f.p).text("message").unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    };
+    let krun = run(Some("krun"));
+    assert!(krun.iter().any(|e| e.contains("the VMM adds")), "{krun:?}");
+    let qemu = run(None);
+    assert!(qemu.iter().all(|e| !e.contains("command line")), "{qemu:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// After `checkpoint_export` the VM stays stopped: restarts (lifecycle,
 /// boot, auto-restart) and a second export fail with `invalid_state`.
 #[test]

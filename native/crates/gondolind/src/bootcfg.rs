@@ -203,35 +203,98 @@ mod tests {
 /// (`COMMAND_LINE_SIZE` 2048 on arm64 and x86_64, with its NUL)
 pub const MAX_KERNEL_CMDLINE: usize = 2047;
 
+/// What libkrun appends to the command line it is given, in `bytes`
+/// (`       tsi_hijack  --` and the like): the line gondolind hands krun
+/// must leave room for it
+pub const KRUN_CMDLINE_RESERVE: usize = 23;
+
 /// Refuses a kernel command line the guest kernel would cut (it silently
-/// drops what does not fit: mounts, tmpfs paths, `ro`).
-pub fn check_cmdline(append: &str) -> Result<(), String> {
-    if append.len() > MAX_KERNEL_CMDLINE {
+/// drops what does not fit: mounts, tmpfs paths, `ro`); `reserve` is what
+/// the VMM adds to the line (in `bytes`).
+pub fn check_cmdline(append: &str, reserve: usize) -> Result<(), String> {
+    let limit = MAX_KERNEL_CMDLINE - reserve;
+    if append.len() > limit {
+        let what = if reserve == 0 {
+            format!("the kernel's {MAX_KERNEL_CMDLINE}")
+        } else {
+            format!("{limit} (the kernel's {MAX_KERNEL_CMDLINE} less {reserve} the VMM adds)")
+        };
         return Err(format!(
-            "the guest kernel command line is {} bytes, more than the kernel's {MAX_KERNEL_CMDLINE}: \
-             use fewer or shorter tmpfs paths and mounts, or a shorter sandbox.append",
+            "the guest kernel command line is {} bytes, more than {what}: use fewer or shorter \
+             tmpfs paths and mounts, or a shorter sandbox.append",
             append.len()
         ));
     }
     Ok(())
 }
 
+/// The kernel's arguments in `line` as it splits them (`next_arg`: spaces
+/// inside double quotes do not split), each with its quotes removed.
+fn kernel_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut arg = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    out.push(std::mem::take(&mut arg));
+                    started = false;
+                }
+            }
+            c => {
+                arg.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(arg);
+    }
+    out
+}
+
 /// `append` with the root mounted read-only: `ro` becomes the first
-/// argument and every `rw` before `--` is dropped, so nothing later (and no
-/// argument after the kernel's `--`, which it passes to init) can undo it.
-pub fn with_root_ro(append: &str) -> String {
+/// argument and every bare `rw` (or `ro`) before `--` is dropped. A `rw`
+/// left anywhere else is refused instead of rewritten: the kernel takes a
+/// quoted `"rw"` as `rw` (the last of `ro`/`rw` wins), and QEMU's initramfs
+/// reads every whitespace-separated word of the line, also after `--` and
+/// inside quoted values, so either could make the root writable again.
+pub fn with_root_ro(append: &str) -> Result<String, String> {
     let mut out = vec!["ro"];
     let mut after_separator = false;
+    // inside a double-quoted value (words there are not arguments)
+    let mut quoted = false;
     for arg in append.split_whitespace() {
-        if arg == "--" {
+        let bare = !quoted;
+        if arg.matches('"').count() % 2 == 1 {
+            quoted = !quoted;
+        }
+        if bare && arg == "--" {
             after_separator = true;
         }
-        if !after_separator && (arg == "rw" || arg == "ro") {
+        if bare && !after_separator && (arg == "rw" || arg == "ro") {
             continue;
         }
         out.push(arg);
     }
-    out.join(" ")
+    let line = out.join(" ");
+    let before_separator = line.split(" -- ").next().unwrap_or("");
+    if line.split_whitespace().any(|w| w == "rw")
+        || kernel_args(before_separator).iter().any(|a| a == "rw")
+    {
+        return Err(
+            "the root disk is attached read-only, but the kernel command line (sandbox.append) asks \
+             for rw in a form gondolind cannot drop (quoted, or after --): remove it"
+                .into(),
+        );
+    }
+    Ok(line)
 }
 
 #[cfg(test)]
@@ -243,21 +306,47 @@ mod root_ro_tests {
         assert_eq!(
             with_root_ro(
                 "console=hvc0 root=/dev/vda rootfstype=ext4 rw init=/init gondolin.tmpfs=/tmp"
-            ),
+            )
+            .unwrap(),
             "ro console=hvc0 root=/dev/vda rootfstype=ext4 init=/init gondolin.tmpfs=/tmp"
         );
         // before the separator, so the kernel (and the initramfs) see it
         assert_eq!(
-            with_root_ro("console=hvc0 rw init=/init -- log rw"),
-            "ro console=hvc0 init=/init -- log rw"
+            with_root_ro("console=hvc0 rw init=/init -- log").unwrap(),
+            "ro console=hvc0 init=/init -- log"
         );
-        assert_eq!(with_root_ro(""), "ro");
+        assert_eq!(with_root_ro("").unwrap(), "ro");
+        // quoted values stay as they are
+        assert_eq!(
+            with_root_ro(r#"console=hvc0 x="a rwx" -- log"#).unwrap(),
+            r#"ro console=hvc0 x="a rwx" -- log"#
+        );
+    }
+
+    /// A `rw` the guest would honour but gondolind cannot drop is refused:
+    /// after `--` (QEMU's initramfs reads it), quoted (the kernel reads it),
+    /// or a word inside a quoted value (the initramfs reads it).
+    #[test]
+    fn rw_that_cannot_be_dropped_is_refused() {
+        for append in [
+            "console=ttyAMA0 -- log rw",
+            r#"console=hvc0 "rw" init=/init"#,
+            r#"console=hvc0 x="1 rw 2""#,
+        ] {
+            let err = with_root_ro(append).unwrap_err();
+            assert!(err.contains("rw"), "{append}: {err}");
+        }
     }
 
     #[test]
     fn long_command_lines_are_refused() {
-        assert!(check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE)).is_ok());
-        let err = check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE + 1)).unwrap_err();
+        assert!(check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE), 0).is_ok());
+        // krun: libkrun appends its own arguments
+        let limit = MAX_KERNEL_CMDLINE - KRUN_CMDLINE_RESERVE;
+        assert!(check_cmdline(&"x".repeat(limit), KRUN_CMDLINE_RESERVE).is_ok());
+        let err = check_cmdline(&"x".repeat(limit + 1), KRUN_CMDLINE_RESERVE).unwrap_err();
+        assert!(err.contains("the VMM adds"), "{err}");
+        let err = check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE + 1), 0).unwrap_err();
         assert!(err.contains("2048 bytes"), "{err}");
     }
 }
