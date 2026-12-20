@@ -248,6 +248,9 @@ pub struct Session {
     debug: HashSet<String>,
     pub(crate) limits: Limits,
     base_append: String,
+    /// the krun runner's capabilities as probed for this start's virtio-fs
+    /// setup, taken by the boot that follows
+    krun_caps: std::cell::RefCell<Option<Result<Vec<String>, String>>>,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
     runtime: Option<Runtime>,
@@ -318,6 +321,7 @@ impl Session {
             debug: HashSet::new(),
             limits,
             base_append: String::new(),
+            krun_caps: Default::default(),
             vfs: None,
             net: NetSetup::None,
             runtime: None,
@@ -919,13 +923,17 @@ impl Session {
         }
         if qemu::is_krun(&cfg.vm) {
             let runner = crate::krun::runner_path(&cfg.vm);
-            if !crate::krun::runner_capabilities(&runner)
-                .iter()
-                .any(|c| c == crate::krun::CAP_VIRTIOFS_SOCKET)
+            let caps = crate::krun::runner_capabilities(&runner);
+            // the boot right after reuses this answer (a failed probe is
+            // not cached, and must not cost two timeouts in one start)
+            self.krun_caps.replace(Some(caps.clone()));
+            if !caps.as_ref().is_ok_and(|c| c.iter().any(|c| c == crate::krun::CAP_VIRTIOFS_SOCKET))
             {
-                let message = format!(
-                    "virtio-fs unavailable ({runner} lacks the virtiofs-socket capability); using sandboxfs"
-                );
+                let why = match &caps {
+                    Ok(_) => "lacks the virtiofs-socket capability".to_string(),
+                    Err(e) => format!("could not be asked for its capabilities: {e}"),
+                };
+                let message = format!("virtio-fs unavailable ({runner} {why}); using sandboxfs");
                 if service.required() {
                     gondolin_log::warn!("{message}");
                     let log = gondolin_proto::session::Log { component: "vfs".into(), message };
@@ -1480,12 +1488,11 @@ impl Session {
             let has_net_device = net_socket.is_some();
             if !has_net_device {
                 // a friendly refusal; `--config-no-tsi` below is what holds
-                crate::krun::check_network_isolation(
-                    &program,
-                    &crate::krun::runner_capabilities(&program),
-                    false,
-                )
-                .map_err(StartError::Fatal)?;
+                let caps = self
+                    .krun_caps
+                    .take()
+                    .unwrap_or_else(|| crate::krun::runner_capabilities(&program));
+                crate::krun::check_network_isolation(&program, &caps).map_err(StartError::Fatal)?;
             }
             let path = rt.dir.0.join(format!("krun-{generation}.json"));
             let json = gondolin_wire::json::to_string(&gondolin_wire::ToValue::to_value(&runner));
@@ -1893,18 +1900,40 @@ fn check_vmm_binary(vm: &gondolin_proto::session::VmConfig) -> Result<(), String
     }
     let program =
         if qemu::is_krun(vm) { crate::krun::runner_path(vm) } else { vm.qemu_path.clone() };
-    match std::process::Command::new(&program)
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new(&program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{program} --version failed ({status})")),
-        Err(err) => Err(format!("cannot run {program}: {err}")),
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("cannot run {program}: {err}"))?;
+    // bounded: a stuck binary must not block the session
+    let deadline = std::time::Instant::now() + VMM_VERSION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("{program} --version failed ({status})")),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                // SAFETY: signals the check's own process group
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                let _ = child.wait();
+                return Err(format!(
+                    "{program} --version did not answer within {}s",
+                    VMM_VERSION_TIMEOUT.as_secs()
+                ));
+            }
+            Err(err) => return Err(format!("cannot run {program}: {err}")),
+        }
     }
 }
+
+/// Time the VMM binary gets to answer `--version`
+const VMM_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Distinguishes the taps of one daemon (Firecracker sessions).
 #[cfg(target_os = "linux")]

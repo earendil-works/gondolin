@@ -64,9 +64,6 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// Optional features announced in `hello`.
 const FEATURES: &[&str] = &[
-    // krun VMs without a network device never get libkrun's TSI (runners
-    // without `no-tsi` are refused)
-    "krun.no_tsi",
     "exec",
     "files",
     "idle_pause",
@@ -76,6 +73,9 @@ const FEATURES: &[&str] = &[
     "mitm_ca",
     "image",
     "net.native",
+    // krun VMs without a network device never get libkrun's TSI (runners
+    // without `no-tsi` are refused)
+    "krun.no_tsi",
 ];
 
 /// Usage for unknown arguments (without arguments the daemon speaks the

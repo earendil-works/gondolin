@@ -60,30 +60,37 @@ pub fn runner_args(config: &Path, has_net_device: bool) -> Vec<String> {
 
 /// Refuses a runner that would give a VM without a network device the
 /// host's network: runners before `no-tsi` leave libkrun's implicit vsock
-/// with TSI on in that case. With a network device libkrun adds no TSI.
+/// with TSI on in that case (with a network device libkrun adds no TSI, so
+/// only VMs without one are checked). A probe that failed refuses too, and
+/// says so.
 pub fn check_network_isolation(
     runner: &str,
-    capabilities: &[String],
-    has_net_device: bool,
+    capabilities: &Result<Vec<String>, String>,
 ) -> Result<(), String> {
-    if has_net_device || capabilities.iter().any(|c| c == CAP_NO_TSI) {
-        return Ok(());
+    match capabilities {
+        Ok(caps) if caps.iter().any(|c| c == CAP_NO_TSI) => Ok(()),
+        Ok(_) => Err(format!(
+            "{runner} lacks the {CAP_NO_TSI} capability: without a network device its VM would reach \
+             the host's network unmediated (libkrun TSI); update the krun runner to match gondolind"
+        )),
+        Err(e) => Err(format!(
+            "could not determine whether {runner} has the {CAP_NO_TSI} capability ({e}); a VM \
+             without a network device needs it (libkrun TSI)"
+        )),
     }
-    Err(format!(
-        "{runner} lacks the {CAP_NO_TSI} capability: without a network device its VM would reach \
-         the host's network unmediated (libkrun TSI); update the krun runner to match gondolind"
-    ))
 }
 
 /// Optional features of the runner binary, one per line of
-/// `--capabilities` (none for runners without that option). Cached in memory
-/// per binary (path, size, mtime). Blocking.
-pub fn runner_capabilities(runner: &str) -> Vec<String> {
+/// `--capabilities` (none for runners without that option). Answers are
+/// cached in memory per binary (path, size, mtime); a failed probe is not
+/// (it says nothing lasting about the binary). Blocking.
+pub fn runner_capabilities(runner: &str) -> Result<Vec<String>, String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     let resolved = crate::qemu::which(runner).unwrap_or_else(|| PathBuf::from(runner));
-    let Ok(meta) = std::fs::metadata(&resolved) else { return Vec::new() };
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| format!("cannot run {}: {e}", resolved.display()))?;
     let mtime = meta
         .modified()
         .ok()
@@ -93,30 +100,68 @@ pub fn runner_capabilities(runner: &str) -> Vec<String> {
     let key = format!("{}|{}|{}", resolved.display(), meta.len(), mtime);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(caps) = cache.lock().unwrap().get(&key) {
-        return caps.clone();
+        return Ok(caps.clone());
     }
-    let caps = probe_capabilities(&resolved, CAPABILITIES_TIMEOUT).unwrap_or_else(|e| {
-        gondolin_log::warn!("{}: {e}; assuming no capabilities", resolved.display());
-        Vec::new()
-    });
-    cache.lock().unwrap().insert(key, caps.clone());
-    caps
+    match probe_capabilities(&resolved, CAPABILITIES_TIMEOUT) {
+        Ok(caps) => {
+            cache.lock().unwrap().insert(key, caps.clone());
+            Ok(caps)
+        }
+        Err(e) => {
+            gondolin_log::warn!("{}: {e}", resolved.display());
+            Err(e)
+        }
+    }
 }
 
-/// Time a runner gets to answer `--capabilities`
+/// Time a runner gets to answer `--capabilities` (exit and output)
 const CAPABILITIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Most `--capabilities` output read, in `bytes`
+const CAPABILITIES_MAX_BYTES: usize = 64 * 1024;
+/// Time the output may still take once the runner exited (a background
+/// process it left may hold the pipe open)
+const CAPABILITIES_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Runs `runner --capabilities`, killing it after `timeout` (a stuck runner
-/// must not block the session).
+/// Runs `runner --capabilities` in a process group of its own, reading its
+/// output while it runs. One deadline covers its exit and its output; the
+/// group is killed when the deadline passes or a process of it still holds
+/// the output after the runner exited.
 fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Vec<String>, String> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::sync::{Arc, Mutex};
     let mut child = std::process::Command::new(runner)
         .arg("--capabilities")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot run --capabilities: {e}"))?;
+    let pgid = child.id() as i32;
+    let kill_group = || {
+        // SAFETY: signals the probe's own process group
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    };
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    if let Some(mut stdout) = child.stdout.take() {
+        let output = output.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut out = output.lock().unwrap();
+                        let room = CAPABILITIES_MAX_BYTES.saturating_sub(out.len());
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+            let _ = done_tx.send(());
+        });
+    }
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -125,22 +170,29 @@ fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Vec
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Ok(None) => {
-                let _ = child.kill();
+                kill_group();
                 let _ = child.wait();
                 return Err(format!("--capabilities took longer than {}s", timeout.as_secs()));
             }
-            Err(e) => return Err(format!("--capabilities failed: {e}")),
+            Err(e) => {
+                kill_group();
+                return Err(format!("--capabilities failed: {e}"));
+            }
         }
     };
+    let drain =
+        deadline.saturating_duration_since(std::time::Instant::now()).min(CAPABILITIES_DRAIN);
+    if done_rx.recv_timeout(drain).is_err() {
+        // something the runner started still holds its output: what it
+        // printed is all there is
+        kill_group();
+    }
     if !status.success() {
         // runners before `--capabilities` exit with their usage
         return Ok(Vec::new());
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.by_ref().take(64 * 1024).read_to_string(&mut out);
-    }
-    Ok(parse_capabilities(&out))
+    let out = output.lock().unwrap();
+    Ok(parse_capabilities(&String::from_utf8_lossy(&out)))
 }
 
 fn parse_capabilities(text: &str) -> Vec<String> {
@@ -261,7 +313,7 @@ pub fn runner_config(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -281,7 +333,20 @@ mod tests {
             parse_capabilities("virtiofs-socket\n\n other \n"),
             vec!["virtiofs-socket", "other"]
         );
-        assert!(runner_capabilities("/nonexistent/gondolin-krun-runner").is_empty());
+        assert!(runner_capabilities("/nonexistent/gondolin-krun-runner").is_err());
+    }
+
+    /// A script in `dir`, written under another name and renamed: a file
+    /// still open for writing cannot be executed (ETXTBSY when another test
+    /// thread forks meanwhile)
+    pub(crate) fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join(name);
+        std::fs::rename(&tmp, &path).unwrap();
+        path
     }
 
     #[test]
@@ -289,16 +354,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gondolind-krun-caps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let slow = dir.join("slow-runner");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").unwrap();
-        let fine = dir.join("runner");
-        std::fs::write(&fine, "#!/bin/sh\necho virtiofs-socket\necho no-tsi\n").unwrap();
-        let old = dir.join("old-runner");
-        std::fs::write(&old, "#!/bin/sh\necho usage >&2\nexit 1\n").unwrap();
-        for f in [&slow, &fine, &old] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let slow = write_script(&dir, "slow-runner", "sleep 30\n");
+        let fine = write_script(&dir, "runner", "echo virtiofs-socket\necho no-tsi\n");
+        let old = write_script(&dir, "old-runner", "echo usage >&2\nexit 1\n");
+        // answers and exits, but a process it left holds the output open
+        let lingering = write_script(&dir, "lingering-runner", "sleep 30 &\necho no-tsi\nexit 0\n");
         let started = std::time::Instant::now();
         let err = probe_capabilities(&slow, std::time::Duration::from_millis(200)).unwrap_err();
         assert!(err.contains("longer than"), "{err}");
@@ -308,6 +368,9 @@ mod tests {
             vec!["virtiofs-socket", "no-tsi"]
         );
         assert!(probe_capabilities(&old, CAPABILITIES_TIMEOUT).unwrap().is_empty());
+        let started = std::time::Instant::now();
+        assert_eq!(probe_capabilities(&lingering, CAPABILITIES_TIMEOUT).unwrap(), vec!["no-tsi"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -320,15 +383,15 @@ mod tests {
 
     #[test]
     fn network_isolation() {
-        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let old = caps(&["virtiofs-socket"]);
-        let err = check_network_isolation("runner", &old, false).unwrap_err();
-        assert!(err.contains("no-tsi"), "{err}");
-        assert!(check_network_isolation("runner", &[], false).is_err());
-        // libkrun adds no TSI next to a network device
-        assert!(check_network_isolation("runner", &old, true).is_ok());
-        let new = caps(&["virtiofs-socket", "no-tsi"]);
-        assert!(check_network_isolation("runner", &new, false).is_ok());
+        let caps = |c: &[&str]| Ok(c.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let err = check_network_isolation("runner", &caps(&["virtiofs-socket"])).unwrap_err();
+        assert!(err.contains("lacks the no-tsi capability"), "{err}");
+        assert!(check_network_isolation("runner", &caps(&[])).is_err());
+        assert!(check_network_isolation("runner", &caps(&["virtiofs-socket", "no-tsi"])).is_ok());
+        // a failed probe refuses, and says why
+        let err =
+            check_network_isolation("runner", &Err("took longer than 5s".into())).unwrap_err();
+        assert!(err.contains("could not determine") && err.contains("5s"), "{err}");
     }
 
     #[test]

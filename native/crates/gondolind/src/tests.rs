@@ -935,19 +935,15 @@ fn uploaded_checkpoints_are_private() {
 /// A fake krun runner in `dir` answering `--capabilities` with `caps` and
 /// logging every other invocation's arguments to `dir/calls`.
 fn fake_krun_runner(dir: &std::path::Path, name: &str, caps: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let runner = dir.join(name);
     let calls = dir.join("calls");
-    std::fs::write(
-        &runner,
-        format!(
-            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'gondolin-krun-runner 0.0.0' ;;\n--capabilities) printf '{caps}' ;;\n*) echo \"$*\" >> '{}' ;;\nesac\n",
+    crate::krun::tests::write_script(
+        dir,
+        name,
+        &format!(
+            "case \"$1\" in\n--version) echo 'gondolin-krun-runner 0.0.0' ;;\n--capabilities) printf '{caps}' ;;\n*) echo \"$*\" >> '{}' ;;\nesac\n",
             calls.display()
         ),
     )
-    .unwrap();
-    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
-    runner
 }
 
 fn krun_start_errors(h: &mut Harness) -> Vec<String> {
