@@ -156,6 +156,8 @@ export type ErrorMessage = {
   message: string;
   /** the error ends request `id` (its exec was refused or failed); `false`: a refused control message, the exec runs on; absent from daemons before this field (then every error but the stdin advisories ends it) */
   final?: boolean;
+  /** where a failed snapshot left the VM's own root disk (`snapshot_failed` after the disk was moved), absolute */
+  recovery_path?: string;
 };
 
 export type SnapshotResponseMessage = {

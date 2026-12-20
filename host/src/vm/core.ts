@@ -264,6 +264,8 @@ export class VM {
   private checkpointed = false;
   /** the checkpoint being written (`close()` waits for it) */
   private checkpointInFlight: Promise<unknown> | null = null;
+  /** why session-socket snapshot requests are refused, or null */
+  private sessionSnapshotsRefused: string | null = null;
   /** {@link checkpointInFlight}, settling once its session-socket request was answered too (stop events carry it) */
   private checkpointAnswered: Promise<unknown> | null = null;
   /** whether `close()` was called; a closed vm must not be restarted */
@@ -745,6 +747,14 @@ export class VM {
    */
   pendingCheckpoint(): Promise<unknown> | null {
     return this.checkpointAnswered ?? this.checkpointInFlight;
+  }
+
+  /**
+   * @internal Refuses session-socket snapshot requests from now on (with
+   * `reason`): a supervisor whose own stop began (`gondolin serve`)
+   */
+  refuseSessionSnapshots(reason: string) {
+    this.sessionSnapshotsRefused = reason;
   }
 
   /**
@@ -1539,6 +1549,9 @@ fi
           maxStdinBytes: this.resolvedSandboxOptions.maxStdinBytes,
           defaultEnv: this.defaultEnv,
           onSnapshot: async (message, answered) => {
+            if (this.sessionSnapshotsRefused) {
+              throw new Error(this.sessionSnapshotsRefused);
+            }
             const checkpoint = await this.checkpointInternal(message.path, {
               keepSessionIpc: true,
               answered,

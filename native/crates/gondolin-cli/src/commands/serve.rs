@@ -726,11 +726,14 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
             Either::Right(Either::Right(Err(e))) => {
                 say!("gondolin serve: a snapshot failed: {e}");
             }
-            Either::Right(Either::Left(sig)) if session.is_snapshotting() => {
+            // no snapshot is admitted once this stop begins (it would race
+            // the stop's own flush)
+            Either::Right(Either::Left(sig)) if !session.refuse_snapshots() => {
                 say!("gondolin serve: stopping once the snapshot is answered (signal {sig})");
                 let code = wait_snapshot(&session, &mut stop).await;
                 // refused before the VM stopped: an ordinary stop after all
                 if code != 0 && exited().is_none() {
+                    session.refuse_snapshots();
                     break if sync_guest(&session).await { 0 } else { 1 };
                 }
                 break code;

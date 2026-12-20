@@ -2434,6 +2434,8 @@ async function runServe(argv: string[]) {
       await end(1);
       return;
     }
+    // a snapshot admitted from now on would race this stop's own sync
+    vm.refuseSessionSnapshots("cannot snapshot: the session is stopping");
     // a snapshot being made owns the stop: its answer and its status
     const snapshot = vm.pendingCheckpoint();
     if (snapshot) {

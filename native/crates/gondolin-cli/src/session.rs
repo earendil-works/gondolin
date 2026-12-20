@@ -19,8 +19,15 @@ pub struct Session {
     snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<(), String>>>,
     /// a snapshot request is being served (the VM stops underneath the
     /// command); cleared when it fails
-    snapshotting: Arc<std::sync::atomic::AtomicBool>,
+    snapshotting: Arc<std::sync::atomic::AtomicU8>,
 }
+
+/// `Session::snapshotting`: no snapshot is being served
+const SNAPSHOT_IDLE: u8 = 0;
+/// `Session::snapshotting`: a snapshot request is being served
+const SNAPSHOT_BUSY: u8 = 1;
+/// `Session::snapshotting`: the session's own stop began, none is admitted
+const SNAPSHOT_REFUSED: u8 = 2;
 
 impl Session {
     /// Starts the VM and registers it.
@@ -42,7 +49,7 @@ impl Session {
         // session with metadata and no listening socket for a dead one)
         let info = registry::session_info(&id, Some(label));
         let (done_tx, snapshot_done) = mpsc::unbounded_channel();
-        let snapshotting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snapshotting = Arc::new(std::sync::atomic::AtomicU8::new(SNAPSHOT_IDLE));
         let snapshot: registry::SnapshotFn = {
             let vm = vm.clone();
             let snapshotting = snapshotting.clone();
@@ -51,16 +58,31 @@ impl Session {
                 let snapshotting = snapshotting.clone();
                 Box::pin(async move {
                     // one at a time: a second request is refused without
-                    // touching the first (its flag, its answer)
-                    if snapshotting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // touching the first (its flag, its answer); none once
+                    // the session's own stop began
+                    if let Err(now) = snapshotting.compare_exchange(
+                        SNAPSHOT_IDLE,
+                        SNAPSHOT_BUSY,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    ) {
                         return Err(registry::SnapshotError {
-                            message: "a checkpoint of this vm is already in progress".into(),
+                            message: if now == SNAPSHOT_REFUSED {
+                                "cannot snapshot: the session is stopping".into()
+                            } else {
+                                "a checkpoint of this vm is already in progress".into()
+                            },
                             recovery_path: None,
                             admitted: false,
                         });
                     }
                     vm.checkpoint(&path).await.map_err(|e| {
-                        snapshotting.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = snapshotting.compare_exchange(
+                            SNAPSHOT_BUSY,
+                            SNAPSHOT_IDLE,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                         registry::SnapshotError {
                             message: e.message,
                             recovery_path: e.recovery_path,
@@ -160,7 +182,17 @@ impl Session {
 
     /// Whether a snapshot request is being served.
     pub fn is_snapshotting(&self) -> bool {
-        self.snapshotting.load(std::sync::atomic::Ordering::SeqCst)
+        self.snapshotting.load(std::sync::atomic::Ordering::SeqCst) == SNAPSHOT_BUSY
+    }
+
+    /// Refuses snapshot requests from now on, unless one is being served:
+    /// `false` then (the caller waits for it, and calls this again if it
+    /// failed before the VM stopped).
+    pub fn refuse_snapshots(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.snapshotting
+            .compare_exchange(SNAPSHOT_IDLE, SNAPSHOT_REFUSED, SeqCst, SeqCst)
+            .map_or_else(|now| now == SNAPSHOT_REFUSED, |_| true)
     }
 
     /// Stops the VM and unregisters.

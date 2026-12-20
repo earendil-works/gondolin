@@ -322,6 +322,12 @@ function endsExec(message: ErrorMessage): boolean {
   );
 }
 
+/**
+ * How long an admitted snapshot's answer may wait for its client to read it
+ * before it counts as delivered and the connection is dropped (`ms`)
+ */
+export const SNAPSHOT_ANSWER_TIMEOUT_MS = 10_000;
+
 function sendFramed(
   socket: net.Socket,
   type: 0 | 1,
@@ -810,6 +816,24 @@ export class SessionIpcServer {
       const answered = new Promise<void>((resolve) => {
         resolveAnswered = resolve;
       });
+      // the answer may wait behind output the client does not read: after
+      // a while it counts as delivered and the connection is dropped, so a
+      // stalled client never holds up the stop
+      const sendAnswer = (payload: ServerMessage, onDone: () => void) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = () => {
+          if (timer) clearTimeout(timer);
+          onDone();
+        };
+        if (!sendJson(socket, payload, done)) {
+          done();
+          return;
+        }
+        timer = setTimeout(() => {
+          socket.destroy();
+          done();
+        }, SNAPSHOT_ANSWER_TIMEOUT_MS);
+      };
       pendingSnapshots += 1;
       let counted = true;
       const markAnswered = () => {
@@ -842,10 +866,10 @@ export class SessionIpcServer {
             });
           };
           // also when the client socket is already gone
-          if (!sendJson(socket, response, afterResponse)) afterResponse();
+          sendAnswer(response, afterResponse);
         })
         .catch((err) => {
-          const payload: ErrorMessage & { recovery_path?: string } = {
+          const payload: ErrorMessage = {
             type: "error",
             code: "snapshot_failed",
             message: errorMessage(err),
@@ -855,7 +879,7 @@ export class SessionIpcServer {
           // the only copy of the VM's own disk: say where, not only in prose
           const recovery = (err as { recoveryPath?: unknown }).recoveryPath;
           if (typeof recovery === "string") payload.recovery_path = recovery;
-          if (!sendJson(socket, payload, markAnswered)) markAnswered();
+          sendAnswer(payload, markAnswered);
         });
     };
 

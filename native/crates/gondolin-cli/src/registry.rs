@@ -19,6 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::engine::{ClientEvent, Engine};
+use gondolind::util::select2;
 
 gondolin_wire::wire_struct! {
     /// Persisted session metadata (`SessionInfo`).
@@ -447,35 +448,59 @@ fn request_error(code: &str, message: &str, id: u32, terminal: bool) -> Json {
 /// external → internal and internal → external exec ids
 type IdMap = (HashMap<u32, u32>, HashMap<u32, u32>);
 
+/// How long an admitted snapshot's answer may wait for its client to read
+/// it (behind output it has not read) before it counts as delivered and the
+/// connection is dropped: a stalled client never holds up the stop
+pub const SNAPSHOT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An admitted snapshot's outcome, reported to `snapshot_done` once: when
+/// its answer was written, or its connection failed or timed out
+type SnapshotOutcome = Arc<Mutex<Option<Result<(), String>>>>;
+
+fn report_snapshot(outcome: &SnapshotOutcome, done: &mpsc::UnboundedSender<Result<(), String>>) {
+    if let Some(result) = outcome.lock().unwrap().take() {
+        let _ = done.send(result);
+    }
+}
+
 async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mutex<Ids>>) {
     let (mut rd, wr) = stream.into_split();
     // all writes go through one task (ordering)
     // the third field: the answer to an admitted snapshot request (how it
     // went)
-    type Outgoing = (u8, Vec<u8>, Option<Result<(), String>>);
+    type Outgoing = (u8, Vec<u8>, Option<SnapshotOutcome>);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let snapshot_done = ctx.snapshot_done.clone();
-    let writer = tokio::spawn(async move {
-        let mut wr = wr;
-        while let Some((kind, payload, snapshot)) = out_rx.recv().await {
-            if write_server_frame(&mut wr, kind, &payload).await.is_err() {
-                if let Some(done) = snapshot {
-                    let _ = snapshot_done.send(done);
-                }
-                // answers still queued are reported, not lost
-                while let Some((_, _, snapshot)) = out_rx.recv().await {
-                    if let Some(done) = snapshot {
-                        let _ = snapshot_done.send(done);
+    // dropped when a snapshot's answer timed out: the connection ends
+    let (cut_tx, mut cut_rx) = mpsc::unbounded_channel::<()>();
+    let writer = {
+        let snapshot_done = snapshot_done.clone();
+        tokio::spawn(async move {
+            let mut wr = wr;
+            let write_all = async {
+                while let Some((kind, payload, snapshot)) = out_rx.recv().await {
+                    if write_server_frame(&mut wr, kind, &payload).await.is_err() {
+                        if let Some(outcome) = snapshot {
+                            report_snapshot(&outcome, &snapshot_done);
+                        }
+                        break;
+                    }
+                    if let Some(outcome) = snapshot {
+                        let _ = wr.flush().await;
+                        report_snapshot(&outcome, &snapshot_done);
                     }
                 }
-                break;
+            };
+            let _ = select2(Box::pin(write_all), Box::pin(cut_rx.recv())).await;
+            // answers still queued are reported, not lost
+            out_rx.close();
+            while let Some((_, _, snapshot)) = out_rx.recv().await {
+                if let Some(outcome) = snapshot {
+                    report_snapshot(&outcome, &snapshot_done);
+                }
             }
-            if let Some(done) = snapshot {
-                let _ = wr.flush().await;
-                let _ = snapshot_done.send(done);
-            }
-        }
-    });
+        })
+    };
     let send_json = {
         let out = out_tx.clone();
         move |v: Json| {
@@ -740,18 +765,15 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                 let out = out_tx.clone();
                 snapshot_ids.lock().unwrap().insert(ext);
                 let ids_of_snapshots = snapshot_ids.clone();
+                let (cut, snapshot_done) = (cut_tx.clone(), snapshot_done.clone());
                 tokio::spawn(async move {
                     let result = snapshot(path).await;
                     ids_of_snapshots.lock().unwrap().remove(&ext);
-                    match result {
-                        Ok((path, name)) => {
-                            let v = gondolin_wire::value!({ "type": "snapshot_response", "id": ext, "path": path, "name": name });
-                            let _ = out.send((
-                                0,
-                                gondolin_wire::json::to_string(&v).into_bytes(),
-                                Some(Ok(())),
-                            ));
-                        }
+                    let (v, done) = match result {
+                        Ok((path, name)) => (
+                            gondolin_wire::value!({ "type": "snapshot_response", "id": ext, "path": path, "name": name }),
+                            Some(Ok(())),
+                        ),
                         Err(e) => {
                             let mut v = request_error("snapshot_failed", &e.message, ext, true);
                             // the only copy of the VM's own disk: say where,
@@ -759,13 +781,24 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             if let Some(path) = &e.recovery_path {
                                 v.insert("recovery_path", path.as_str());
                             }
-                            let done = e.admitted.then(|| Err(e.message.clone()));
-                            let _ = out.send((
-                                0,
-                                gondolin_wire::json::to_string(&v).into_bytes(),
-                                done,
-                            ));
+                            (v, e.admitted.then(|| Err(e.message.clone())))
                         }
+                    };
+                    let Some(done) = done else {
+                        let _ =
+                            out.send((0, gondolin_wire::json::to_string(&v).into_bytes(), None));
+                        return;
+                    };
+                    let outcome: SnapshotOutcome = Arc::new(Mutex::new(Some(done)));
+                    let _ = out.send((
+                        0,
+                        gondolin_wire::json::to_string(&v).into_bytes(),
+                        Some(outcome.clone()),
+                    ));
+                    tokio::time::sleep(SNAPSHOT_ANSWER_TIMEOUT).await;
+                    if outcome.lock().unwrap().is_some() {
+                        let _ = cut.send(());
+                        report_snapshot(&outcome, &snapshot_done);
                     }
                 });
             }
