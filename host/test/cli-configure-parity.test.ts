@@ -111,8 +111,13 @@ test.after(() => fs.rmSync(hostDir, { recursive: true, force: true }));
 
 /** A `gondolin serve` configuration file in `hostDir` */
 function serveConfig(name: string, config: unknown): string {
+  return serveConfigText(name, JSON.stringify(config));
+}
+
+/** A `gondolin serve` configuration file with exactly this JSON text */
+function serveConfigText(name: string, text: string): string {
   const file = path.join(hostDir, `${name}.json`);
-  fs.writeFileSync(file, JSON.stringify(config));
+  fs.writeFileSync(file, text);
   return file;
 }
 const rootDisk = path.join(hostDir, "box.raw");
@@ -391,11 +396,39 @@ const cases: Case[] = [
       "serve",
       "--print-configure",
       "--config",
-      serveConfig("serve-cpus-float", { cpus: 2.0 }),
+      serveConfigText("serve-cpus-float", '{ "cpus": 2.0 }'),
     ],
     check: (out) => {
       assert.equal(out.configure.vm.cpus, 2);
     },
+  },
+  {
+    name: "serve reads whole tmpfs sizes written as floats as whole",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfigText(
+        "serve-tmpfs-floats",
+        '{ "tmpfs": { "/tmp": { "size": 1024.0 }, "/b": { "size": 1e3 } } }',
+      ),
+    ],
+    check: (out) => {
+      assert.deepEqual(out.configure.vm.append_extra, [
+        "gondolin.tmpfs=/b:size=1000,/tmp:size=1024",
+      ]);
+    },
+  },
+  {
+    name: "serve sorts tmpfs paths as the SDK does",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-tmpfs-unicode", {
+        tmpfs: { "/\u{1F600}": {}, "/\uFF21": {}, "/z": {} },
+      }),
+    ],
   },
   {
     name: "serve on firecracker",
@@ -592,6 +625,11 @@ const serveRefusals: Array<[string, unknown, string]> = [
     "a tmpfs size",
     { tmpfs: { "/tmp": { size: "0" } } },
     "tmpfs./tmp.size must be bytes, a k/m/g suffixed size or a percentage",
+  ],
+  [
+    "a fractional tmpfs size",
+    { tmpfs: { "/tmp": { size: 1.5 } } },
+    "tmpfs./tmp.size must be a positive size",
   ],
   [
     "a tmpfs mode",

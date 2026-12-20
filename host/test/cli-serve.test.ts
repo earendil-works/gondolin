@@ -13,6 +13,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { ensureGuestAssets } from "../src/assets.ts";
+import { connectToSession } from "../src/session-registry.ts";
 import { resolveNativeCli } from "./helpers/native-cli.ts";
 import { scheduleForceExit, shouldSkipVmTests } from "./helpers/vm-fixture.ts";
 
@@ -761,3 +762,262 @@ for (const [name, cli] of clis()) {
     assert.equal(await r.exited, 0, r.stderr());
   });
 }
+
+/** A session socket client sending `messages` in order on one connection */
+function socketClient(socketPath: string) {
+  const messages: any[] = [];
+  let closed = false;
+  const client = connectToSession(socketPath, {
+    onJson: (m: any) => {
+      if (m.type !== "status") messages.push(m);
+    },
+    onBinary: () => {},
+    onClose: () => {
+      closed = true;
+    },
+  });
+  const wait = async (pred: (m: any) => boolean, ms = 30_000) => {
+    for (let i = 0; i < ms / 20; i++) {
+      const m = messages.find(pred);
+      if (m) return m;
+      if (closed) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return messages.find(pred) ?? null;
+  };
+  return { client, messages, wait, closed: () => closed };
+}
+
+for (const [name, cli] of clis()) {
+  test(`serve (${name} cli): a snapshot onto the disk's own name, or through a symlink to it, keeps it`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-alias-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const direction of ["alias as the disk", "alias as the target"]) {
+      const real = await qcowDisk(cli, dir);
+      const alias = path.join(dir, "alias.qcow");
+      fs.rmSync(alias, { force: true });
+      fs.symlinkSync(real, alias);
+      const [disk, target] =
+        direction === "alias as the disk" ? [alias, real] : [real, alias];
+      const r = await startServe(cli, { rootDisk: { path: disk } });
+      killAfter(t, r);
+      const w = await run(cli, [
+        "exec",
+        "--sock",
+        r.ready.socket,
+        "--",
+        "/bin/sh",
+        "-c",
+        `echo '${direction}' > /opt/marker`,
+      ]);
+      assert.equal(w.code, 0, w.stderr);
+      const snap = await run(cli, [
+        "snapshot",
+        r.ready.session,
+        "--output",
+        target,
+      ]);
+      assert.equal(snap.code, 0, `${direction}: ${snap.stderr} ${r.stderr()}`);
+      assert.equal(await r.exited, 0, r.stderr());
+      // a regular file with the data, that boots
+      assert.ok(fs.statSync(target).isFile(), direction);
+      const booted = await startServe(cli, { rootDisk: { path: target } });
+      killAfter(t, booted);
+      const cat = await run(cli, [
+        "exec",
+        "--sock",
+        booted.ready.socket,
+        "--",
+        "/bin/cat",
+        "/opt/marker",
+      ]);
+      assert.equal(cat.stdout, `${direction}\n`, cat.stderr);
+      process.kill(booted.ready.pid, "SIGTERM");
+      assert.equal(await booted.exited, 0, booted.stderr());
+      fs.rmSync(alias, { force: true });
+      fs.rmSync(real, { force: true });
+    }
+  });
+
+  test(`serve (${name} cli): a root disk in a directory nobody may write starts, unlocked`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const { dir, disk } = await serveDisk(t, "rodir");
+    const sealed = path.join(dir, "sealed");
+    fs.mkdirSync(sealed);
+    const inside = path.join(sealed, "root.raw");
+    fs.renameSync(disk, inside);
+    fs.chmodSync(sealed, 0o555);
+    try {
+      for (const readOnly of [true, false]) {
+        const r = await startServe(cli, {
+          rootDisk: { path: inside, readOnly },
+        });
+        killAfter(t, r);
+        const ok = await run(cli, [
+          "exec",
+          "--sock",
+          r.ready.socket,
+          "--",
+          "true",
+        ]);
+        assert.equal(ok.code, 0, ok.stderr);
+        process.kill(r.ready.pid, "SIGTERM");
+        assert.equal(await r.exited, 0, r.stderr());
+      }
+    } finally {
+      fs.chmodSync(sealed, 0o755);
+    }
+  });
+
+  test(`serve (${name} cli): of two snapshots at once one is made, the other refused`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-two-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const disk = await qcowDisk(cli, dir);
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    const outputs = ["a", "b"].map((n) => path.join(dir, `${n}.qcow2`));
+    const results = await Promise.all(
+      outputs.map((output) =>
+        run(cli, ["snapshot", r.ready.session, "--output", output]),
+      ),
+    );
+    const made = results.filter((x) => x.code === 0);
+    assert.equal(made.length, 1, results.map((x) => x.stderr).join(" | "));
+    const refused = results.find((x) => x.code !== 0)!;
+    assert.match(refused.stderr, /already in progress/);
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+    assert.equal(outputs.filter((o) => fs.existsSync(o)).length, 1);
+  });
+
+  test(`serve (${name} cli): a stop during a snapshot leaves it its answer`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "gondolin-serve-stopsnap-"),
+    );
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const disk = await qcowDisk(cli, dir);
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    const output = path.join(dir, "snap.qcow2");
+    const s = socketClient(r.ready.socket);
+    // one connection: a command, then the snapshot (the answer must not be
+    // lost with the connection's command client)
+    s.client.send({ type: "exec", id: 1, cmd: "/bin/true" });
+    assert.ok(await s.wait((m) => m.type === "exec_response"));
+    s.client.send({ type: "snapshot", id: 2, path: output });
+    // the supervisor stops serve meanwhile
+    await new Promise((res) => setTimeout(res, 5));
+    process.kill(r.ready.pid, "SIGTERM");
+    const answer = await s.wait((m) => m.id === 2);
+    s.client.close();
+    assert.equal(answer?.type, "snapshot_response", JSON.stringify(s.messages));
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+    assert.ok(fs.statSync(output).isFile());
+  });
+
+  test(`serve (${name} cli): a stop during a refused snapshot is an ordinary stop`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const { disk } = await serveDisk(t, "stoprefused");
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    // a raw disk: refused (after the checkpoint's own flush)
+    const snap = run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      path.join(path.dirname(disk), "never.qcow2"),
+    ]);
+    await new Promise((res) => setTimeout(res, 20));
+    process.kill(r.ready.pid, "SIGTERM");
+    assert.notEqual((await snap).code, 0);
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+  });
+}
+
+test("serve (native cli): a detached serve's handshake and log stay out of the VMM and its watchdog", {
+  skip: skip || (!resolveNativeCli() ? "static CLI not built" : false),
+  timeout,
+}, async (t) => {
+  const cli = [resolveNativeCli()!];
+  const dir = fs.mkdtempSync("/tmp/gsf-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const started = await new Promise<Run>((resolve, reject) => {
+    const child = spawn(cli[0]!, ["serve", "--detach"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, TMPDIR: dir },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (d) => {
+      stdout += d;
+    });
+    child.stderr.setEncoding("utf8").on("data", (d) => {
+      stderr += d;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end("{}");
+  });
+  assert.equal(started.code, 0, started.stderr);
+  const ready = JSON.parse(started.stdout.trim());
+  t.after(() => {
+    try {
+      process.kill(ready.pid, "SIGTERM");
+    } catch {
+      // gone
+    }
+  });
+  const lsof = (pid: number) =>
+    new Promise<string>((resolve) => {
+      const p = spawn("lsof", ["-n", "-P", "-p", String(pid)], {
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let out = "";
+      p.stdout.setEncoding("utf8").on("data", (d) => {
+        out += d;
+      });
+      p.on("close", () => resolve(out));
+      p.on("error", () => resolve(""));
+    });
+  const pgrep = await new Promise<string>((resolve) => {
+    const p = spawn("pgrep", ["-f", `--vmm-watchdog ${ready.vmmPid}`], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let out = "";
+    p.stdout.setEncoding("utf8").on("data", (d) => {
+      out += d;
+    });
+    p.on("close", () => resolve(out.trim()));
+  });
+  for (const pid of [
+    ready.vmmPid,
+    ...pgrep.split("\n").filter(Boolean).map(Number),
+  ]) {
+    const fds = await lsof(pid);
+    if (!fds) return t.skip("lsof unavailable");
+    assert.doesNotMatch(
+      fds,
+      /gondolin-serve-/,
+      `pid ${pid} holds the temporary log`,
+    );
+    // the acknowledgement pipe: a pipe whose other end is gone (the
+    // starting process closed it); the VMM's own pipes have peers
+    const orphanPipe = fds
+      .split("\n")
+      .find((l) => /\sPIPE\s/.test(l) && !l.includes("->"));
+    assert.equal(orphanPipe, undefined, `pid ${pid} holds the handshake pipe`);
+  }
+  process.kill(ready.pid, "SIGTERM");
+});

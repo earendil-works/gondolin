@@ -12,7 +12,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { VmCheckpoint } from "../src/checkpoint.ts";
-import { VM, type VmStopEvent } from "../src/vm/core.ts";
+import { type CheckpointError, VM, type VmStopEvent } from "../src/vm/core.ts";
 import {
   scheduleForceExit,
   shouldSkipVmTests,
@@ -158,5 +158,116 @@ test("checkpoint: replaces an older checkpoint only once complete", {
     assert.ok(fs.statSync(path.join(target, "inside")).isDirectory());
   } finally {
     await vm.close();
+  }
+});
+
+/**
+ * A daemon that reports the VM `stopped` and goes away before its `exit`
+ * report still ends the VM for `onStop` (a fake daemon speaking the
+ * controller protocol drops the exit frame).
+ */
+test("vm.onStop: a stop whose exit report never came still counts", {
+  timeout: 30_000,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-no-exit-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const transport = path.resolve(
+    import.meta.dirname,
+    "../src/native/transport.ts",
+  );
+  const daemon = path.join(dir, "daemon.mjs");
+  fs.writeFileSync(
+    daemon,
+    `import { encodeNativeFrame, decodeNativeFrame, NativeFrameReader } from ${JSON.stringify(transport)};
+const send = (t, id, p) => process.stdout.write(encodeNativeFrame({ v: 1, t, id, p }));
+send("hello", 0, { protocol: 1, version: "0.0.0", features: ["exec", "files", "image"], pid: process.pid });
+const reader = new NativeFrameReader();
+process.stdin.on("data", (chunk) => reader.push(chunk, (frame) => {
+  const m = decodeNativeFrame(frame);
+  if (m.t === "client_open") {
+    send("status", 0, { state: "running", vmm_pid: null });
+    send("client_status", 0, { client: m.p.client, state: "running" });
+    // the VM stops: the status arrives, the exit report does not
+    setTimeout(() => { send("status", 0, { state: "stopped", vmm_pid: null }); setTimeout(() => process.exit(0), 50); }, 300);
+    return;
+  }
+  if (m.id) send(m.t + "_result", m.id, { ok: true });
+}));
+process.stdin.on("end", () => process.exit(0));
+`,
+  );
+  const vm = await VM.create({
+    native: { command: [process.execPath, daemon], remote: true, image: "x" },
+    sandbox: { vmm: "qemu", netEnabled: false },
+    vfs: null,
+    startTimeoutMs: 10_000,
+  });
+  const events: VmStopEvent[] = [];
+  vm.onStop((e) => events.push(e));
+  try {
+    await vm.start();
+    await until(() => events.length > 0, 5000);
+    assert.equal(events.length, 1, JSON.stringify(events));
+  } finally {
+    await vm.close().catch(() => {});
+  }
+});
+
+test("checkpoint: every failed export keeps its own recovery disk, named in recoveryPath", {
+  skip,
+  timeout: timeout * 2,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-recovery-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = await VM.create({ vfs: null, sandbox: { netEnabled: false } });
+  await base.checkpoint(path.join(dir, "base.qcow2"));
+  // the same mistaken target (a directory) for two VMs of one process
+  const target = path.join(dir, "bad");
+  fs.mkdirSync(path.join(target, "inside"), { recursive: true });
+  const kept: string[] = [];
+  for (const name of ["first", "second"]) {
+    const disk = path.join(dir, `${name}.qcow2`);
+    fs.copyFileSync(path.join(dir, "base.qcow2"), disk);
+    const vm = await VM.create({
+      vfs: null,
+      sandbox: {
+        netEnabled: false,
+        rootDiskPath: disk,
+        rootDiskFormat: "qcow2",
+      },
+    });
+    try {
+      const w = await vm.exec(["/bin/sh", "-c", `echo ${name} > /opt/name`]);
+      assert.equal(w.exitCode, 0, w.stderr);
+      const err = (await vm.checkpoint(target).then(
+        () => assert.fail("the checkpoint reported success"),
+        (e: Error) => e,
+      )) as CheckpointError;
+      assert.ok(err.recoveryPath, err.message);
+      assert.ok(err.message.includes(err.recoveryPath!), err.message);
+      kept.push(err.recoveryPath!);
+    } finally {
+      await vm.close();
+    }
+  }
+  assert.notEqual(kept[0], kept[1]);
+  for (const [i, name] of ["first", "second"].entries()) {
+    // each is its VM's disk, with its last write
+    const disk = path.join(dir, `${name}-back.qcow2`);
+    fs.renameSync(kept[i]!, disk);
+    const vm = await VM.create({
+      vfs: null,
+      sandbox: {
+        netEnabled: false,
+        rootDiskPath: disk,
+        rootDiskFormat: "qcow2",
+      },
+    });
+    try {
+      const r = await vm.exec(["/bin/cat", "/opt/name"]);
+      assert.equal(r.stdout, `${name}\n`, r.stderr);
+    } finally {
+      await vm.close();
+    }
   }
 });
