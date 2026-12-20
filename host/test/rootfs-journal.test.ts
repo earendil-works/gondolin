@@ -1,7 +1,8 @@
 /**
- * The rootfs image is journaled, so a persistent root disk survives a crash
- * of its VM, and the guest's init still mounts a read-only disk whose journal
- * needs recovery (it cannot be replayed there).
+ * The rootfs image is journaled (one 16 MiB journal rule, fixed sizes
+ * checked), and the guest's init mounts the root read-only only when asked
+ * (`ro`) or when the device is read-only, never without replaying the
+ * journal, and fails the boot rather than coming up stale or read-only.
  */
 
 import assert from "node:assert/strict";
@@ -153,10 +154,8 @@ test("initramfs: the root is mounted read-only only when asked or forced", () =>
   assert.deepEqual(rw.calls, ["-t ext4 -o rw /dev/vda /newroot"]);
 
   // `ro` on the command line (gondolind's read-only views)
-  for (const setup of ["root_ro=1"]) {
-    const ro = runMountRoot({ mountStub: "return 0", setup });
-    assert.deepEqual(ro.calls, ["-t ext4 -o ro /dev/vda /newroot"]);
-  }
+  const ro = runMountRoot({ mountStub: "return 0", setup: "root_ro=1" });
+  assert.deepEqual(ro.calls, ["-t ext4 -o ro /dev/vda /newroot"]);
   // a read-only device (rootfs.mode readonly) and the overlay's lower
   assert.deepEqual(
     runMountRoot({ mountStub: "return 0", deviceRo: true }).calls,

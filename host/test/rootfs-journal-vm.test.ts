@@ -247,9 +247,12 @@ test("journaled root (qemu): a corrupt journal fails the boot instead of mountin
   const fd = fs.openSync(disk, "r+");
   fs.writeSync(fd, Buffer.alloc(4), 0, 4, block * 4096);
   fs.closeSync(fd);
+  // the guest's console reaches the debug log with protocol debugging
+  const lines: string[] = [];
   const vm = await VM.create({
     startTimeoutMs: 15000,
-    sandbox: sandbox("qemu", disk),
+    sandbox: { ...sandbox("qemu", disk), debug: ["protocol"] },
+    debugLog: (_component, message) => lines.push(message),
   });
   try {
     const result: string = await vm
@@ -259,6 +262,95 @@ test("journaled root (qemu): a corrupt journal fails the boot instead of mountin
         (e: Error) => e.message,
       );
     assert.doesNotMatch(result, /^booted/, result);
+    // for this reason, not another
+    assert.match(lines.join("\n"), /cannot mount \/dev\/vda \(rw\)/);
+  } finally {
+    await vm.close().catch(() => {});
+  }
+});
+
+test("journaled root: a clean disk boots read-only as a read-only device", {
+  timeout,
+}, async (t) => {
+  for (const backend of backends) {
+    const skip = await skipReason(backend);
+    if (skip) continue;
+    const disk = await freshDisk(t);
+    const vm = await VM.create({ sandbox: sandbox(backend, disk, true) });
+    try {
+      const out = await sh(
+        vm,
+        "cat /sys/block/vda/ro; grep ' / ' /proc/mounts",
+      );
+      assert.match(out, /^1$/m, `${backend}: ${out}`);
+      assert.match(out, / ro[,\s]/, `${backend}: ${out}`);
+    } finally {
+      await vm.close();
+    }
+  }
+});
+
+test("journaled root (qemu): an image whose initramfs does not know ro gets no read-only view", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  const assets = await ensureGuestAssets();
+  const disk = await freshDisk(t);
+  // used once: the journal needs replaying
+  let vm = await VM.create({ sandbox: sandbox("qemu", disk) });
+  await sh(vm, "echo used > /used && sync");
+  await vm.close();
+  // the same kernel and initramfs, but a manifest without "root-ro" (an
+  // image built before read-only views)
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-old-image-"));
+  t.after(() => fs.rmSync(old, { recursive: true, force: true }));
+  fs.copyFileSync(assets.kernelPath, path.join(old, "vmlinuz-virt"));
+  fs.copyFileSync(assets.initrdPath, path.join(old, "initramfs.cpio.lz4"));
+  fs.writeFileSync(
+    path.join(old, "manifest.json"),
+    JSON.stringify({ features: ["vsock"] }),
+  );
+  vm = await VM.create({
+    startTimeoutMs: 15000,
+    sandbox: {
+      ...sandbox("qemu", disk, true),
+      imagePath: {
+        kernelPath: path.join(old, "vmlinuz-virt"),
+        initrdPath: path.join(old, "initramfs.cpio.lz4"),
+        rootfsPath: assets.rootfsPath,
+      },
+    },
+  });
+  try {
+    await assert.rejects(vm.exec("true").result, /root-ro/);
+  } finally {
+    await vm.close().catch(() => {});
+  }
+});
+
+test("journaled root (qemu): a kernel command line that would be cut is refused", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  const disk = await freshDisk(t);
+  // long tmpfs paths: the kernel would cut the line, and `ro` with it
+  const tmpfs = Object.fromEntries(
+    [
+      "/tmp",
+      ...Array.from({ length: 12 }, (_, i) => `/tmp/${i}${"x".repeat(165)}`),
+    ].map((p) => [p, {}]),
+  );
+  const vm = await VM.create({
+    startTimeoutMs: 15000,
+    sandbox: { ...sandbox("qemu", disk, true), tmpfs },
+  });
+  try {
+    await assert.rejects(
+      vm.exec("true").result,
+      /kernel command line is \d+ bytes/,
+    );
   } finally {
     await vm.close().catch(() => {});
   }
