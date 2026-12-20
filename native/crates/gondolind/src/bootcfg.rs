@@ -266,31 +266,63 @@ fn kernel_args(line: &str) -> Vec<String> {
 /// reads every whitespace-separated word of the line, also after `--` and
 /// inside quoted values, so either could make the root writable again.
 pub fn with_root_ro(append: &str) -> Result<String, String> {
-    let mut out = vec!["ro"];
+    // the words of `append` with their byte ranges; a bare `rw` or `ro`
+    // before a bare `--` is cut out, everything else is kept byte for byte
+    let mut drop: Vec<(usize, usize)> = Vec::new();
     let mut after_separator = false;
     // inside a double-quoted value (words there are not arguments)
     let mut quoted = false;
-    for arg in append.split_whitespace() {
-        let bare = !quoted;
-        if arg.matches('"').count() % 2 == 1 {
-            quoted = !quoted;
+    let mut start = None;
+    let bytes = append.as_bytes();
+    for i in 0..=bytes.len() {
+        let space = i == bytes.len() || bytes[i].is_ascii_whitespace();
+        match (start, space) {
+            (None, false) => start = Some(i),
+            (Some(s), true) => {
+                start = None;
+                let word = &append[s..i];
+                let bare = !quoted;
+                if word.matches('"').count() % 2 == 1 {
+                    quoted = !quoted;
+                }
+                if bare && word == "--" {
+                    after_separator = true;
+                }
+                if bare && !after_separator && (word == "rw" || word == "ro") {
+                    drop.push((s, i));
+                }
+            }
+            _ => {}
         }
-        if bare && arg == "--" {
-            after_separator = true;
-        }
-        if bare && !after_separator && (arg == "rw" || arg == "ro") {
-            continue;
-        }
-        out.push(arg);
     }
-    let line = out.join(" ");
-    let before_separator = line.split(" -- ").next().unwrap_or("");
-    if line.split_whitespace().any(|w| w == "rw")
-        || kernel_args(before_separator).iter().any(|a| a == "rw")
-    {
+    let mut kept = String::with_capacity(append.len());
+    let mut at = 0;
+    for (s, e) in drop {
+        kept.push_str(&append[at..s]);
+        at = e;
+        // the space after a dropped word goes with it
+        if append[at..].starts_with(|c: char| c.is_ascii_whitespace()) {
+            at += 1;
+        }
+    }
+    kept.push_str(&append[at..]);
+    let kept = kept.trim();
+    let line = if kept.is_empty() { "ro".to_string() } else { format!("ro {kept}") };
+    // whatever is left is refused, wherever it is: the kernel reads a quoted
+    // `"rw"` as `rw` (also after a quoted value holding ` -- `), and QEMU's
+    // initramfs reads every whitespace-separated word, also after `--`
+    if line.split_whitespace().any(|w| w == "rw") || kernel_args(&line).iter().any(|a| a == "rw") {
         return Err(
             "the root disk is attached read-only, but the kernel command line (sandbox.append) asks \
              for rw in a form gondolind cannot drop (quoted, or after --): remove it"
+                .into(),
+        );
+    }
+    // the guest's tmpfs overlay over the root would make it writable again
+    if line.split_whitespace().any(|w| w == "gondolin.overlay") {
+        return Err(
+            "the root disk is attached read-only for a journal replay, but the kernel command line \
+             (sandbox.append) asks for gondolin.overlay, a writable layer over it: remove it"
                 .into(),
         );
     }
@@ -316,10 +348,14 @@ mod root_ro_tests {
             "ro console=hvc0 init=/init -- log"
         );
         assert_eq!(with_root_ro("").unwrap(), "ro");
-        // quoted values stay as they are
+        // quoted values stay as they are, spaces too
         assert_eq!(
             with_root_ro(r#"console=hvc0 x="a rwx" -- log"#).unwrap(),
             r#"ro console=hvc0 x="a rwx" -- log"#
+        );
+        assert_eq!(
+            with_root_ro(r#"console=hvc0 rw x="a  b""#).unwrap(),
+            r#"ro console=hvc0 x="a  b""#
         );
     }
 
@@ -332,10 +368,19 @@ mod root_ro_tests {
             "console=ttyAMA0 -- log rw",
             r#"console=hvc0 "rw" init=/init"#,
             r#"console=hvc0 x="1 rw 2""#,
+            // a quoted value holding " -- " is no separator
+            r#"console=hvc0 rw init=/init x="a -- b" "rw""#,
         ] {
             let err = with_root_ro(append).unwrap_err();
             assert!(err.contains("rw"), "{append}: {err}");
         }
+    }
+
+    /// The guest's overlay marker is a writable layer over a view.
+    #[test]
+    fn the_overlay_marker_is_refused_over_a_view() {
+        let err = with_root_ro("console=ttyAMA0 gondolin.overlay").unwrap_err();
+        assert!(err.contains("gondolin.overlay"), "{err}");
     }
 
     #[test]
