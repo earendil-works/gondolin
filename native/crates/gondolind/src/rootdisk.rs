@@ -587,20 +587,27 @@ pub const IMAGE_FEATURE_ROOT_RO: &str = "root-ro";
 /// a matching checksum when it lists one) and lists the feature. The reason
 /// otherwise. Explicit asset paths from several images, or an initramfs
 /// outside its image directory, cannot be told apart from an old one.
-fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), String> {
+pub(crate) fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), String> {
     let path = Path::new(initrd);
     let dir = path.parent().unwrap_or(Path::new("."));
     let Some(manifest) = gondolin_assets::manifest::load_manifest(dir) else {
         return Err(format!("no manifest.json beside the initramfs {initrd}"));
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if manifest.asset_files().initramfs != name {
-        return Err(format!("the manifest.json beside {initrd} describes another initramfs"));
+    // named and checksummed explicitly: no default names, no blank sums
+    match manifest.assets.as_ref().map(|a| a.initramfs.as_str()) {
+        Some(n) if n == name => {}
+        Some(_) => {
+            return Err(format!("the manifest.json beside {initrd} describes another initramfs"));
+        }
+        None => return Err(format!("the manifest.json beside {initrd} names no initramfs")),
     }
-    if let Some(sum) =
+    let Some(sum) =
         manifest.checksums.as_ref().map(|c| c.initramfs.clone()).filter(|s| !s.is_empty())
-        && gondolin_assets::manifest::sha256_file(path).ok().as_deref() != Some(sum.as_str())
-    {
+    else {
+        return Err(format!("the manifest.json beside {initrd} has no initramfs checksum"));
+    };
+    if gondolin_assets::manifest::sha256_file(path).ok().as_deref() != Some(sum.as_str()) {
         return Err(format!("{initrd} does not match the checksum in the manifest.json beside it"));
     }
     let listed = matches!(
@@ -623,7 +630,9 @@ fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), String> {
 /// read-only device, as before; one whose superblock cannot be read here
 /// becomes a view too (a view is right for a clean disk as well). QEMU's
 /// initramfs must know `ro` (an older image would mount the root read-write
-/// over the layer): refused unless the initramfs's manifest says so.
+/// over the layer): refused unless the initramfs's manifest says so, except
+/// for a disk only not known to be clean, which then stays a read-only
+/// device as before.
 /// Returns whether it made a view.
 fn read_only_view(
     disk: &mut RootDisk,
@@ -633,7 +642,8 @@ fn read_only_view(
 ) -> Result<bool, String> {
     let path = PathBuf::from(&disk.path);
     let format = Format::parse(&disk.format)?;
-    let why = match ext4_needs_recovery(&path, format) {
+    let checked = ext4_needs_recovery(&path, format);
+    let why = match &checked {
         Ok(false) => return Ok(false),
         Ok(true) => "needs its journal replayed (its VM was not shut down cleanly)".to_string(),
         Err(e) => format!("cannot be checked for a journal to replay ({e})"),
@@ -646,6 +656,16 @@ fn read_only_view(
         disk.snapshot = false;
     } else {
         if let Err(reason) = initramfs_has_feature(initrd, IMAGE_FEATURE_ROOT_RO) {
+            if checked.is_err() {
+                // not known to need a replay, and no view possible with
+                // this image: attached read-only as before this version (a
+                // disk that does need one fails its boot, as it did then)
+                gondolin_log::warn!(
+                    "root disk {} {why}; this image cannot take a read-only view ({reason}): attached as a read-only device",
+                    path.display()
+                );
+                return Ok(false);
+            }
             return Err(format!(
                 "root disk {} {why}, so a read-only boot attaches it below a throwaway layer; this \
                  initramfs cannot be shown to mount the root read-only then ({reason}): use an \
@@ -1655,8 +1675,12 @@ mod tests {
             initrd_path: "/nowhere/initramfs.cpio.lz4".into(),
             ..crate::tests::test_vm()
         };
-        let err = prepare(&mut vm, &t.0, false, None).unwrap_err();
-        assert!(err.contains("cannot be checked for a journal"), "{err}");
+        // QEMU with an image that cannot take a view: not known to need a
+        // replay, so a read-only device as before this version
+        let p = prepare(&mut vm, &t.0, false, None).unwrap();
+        assert!(!p.mount_ro);
+        let d = vm.root_disk.unwrap();
+        assert!(d.read_only && !d.snapshot);
     }
 
     /// A read-only disk whose journal needs replaying is a view: below a
@@ -1714,6 +1738,11 @@ mod tests {
         refused("describes another initramfs");
         manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", &"0".repeat(64));
         refused("does not match the checksum");
+        // incomplete evidence is no evidence: no checksum, no name
+        manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", "");
+        refused("has no initramfs checksum");
+        std::fs::write(image.join("manifest.json"), r#"{"features":["root-ro"]}"#).unwrap();
+        refused("names no initramfs");
         manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", &sum);
         let kernel = initrd.display().to_string();
         let mut vm = vm_with(ro(disk(None, &raw, "raw")), &kernel);

@@ -1514,6 +1514,19 @@ impl Session {
         // device takes the journal replay), `ro`; checked against the
         // kernel's limit (a cut line would silently drop arguments)
         let krun = qemu::is_krun(&cfg.vm);
+        // a view on QEMU relies on its initramfs: checked again at every
+        // VMM start (an explicit asset path may have changed since)
+        if root_ro && !krun && !crate::firecracker::is_firecracker(&cfg.vm) {
+            crate::rootdisk::initramfs_has_feature(
+                &cfg.vm.initrd_path,
+                crate::rootdisk::IMAGE_FEATURE_ROOT_RO,
+            )
+            .map_err(|reason| {
+                StartError::Fatal(format!(
+                    "the root disk boots read-only below a throwaway layer, but the initramfs can no longer be shown to mount it read-only ({reason})"
+                ))
+            })?;
+        }
         let guest_append = |append: &str| -> Result<String, StartError> {
             let append = match &rt.virtiofs {
                 Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),

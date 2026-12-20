@@ -1493,8 +1493,15 @@ async fn read_only_root_disks_are_views_mounted_ro() {
     data[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
     data[1024 + 0x60] = 0x4 | 0x2;
     std::fs::write(&disk, data).unwrap();
-    std::fs::write(dir.join("manifest.json"), r#"{"features":["root-ro"]}"#).unwrap();
     std::fs::write(dir.join("initramfs.cpio.lz4"), b"initramfs").unwrap();
+    let sum = gondolin_assets::manifest::sha256_file(&dir.join("initramfs.cpio.lz4")).unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        format!(
+            r#"{{"features":["root-ro"],"assets":{{"kernel":"vmlinuz-virt","initramfs":"initramfs.cpio.lz4","rootfs":"rootfs.ext4"}},"checksums":{{"kernel":"","initramfs":"{sum}","rootfs":""}}}}"#
+        ),
+    )
+    .unwrap();
     let vm = VmConfig {
         qemu_path: vmm.display().to_string(),
         kernel_path: dir.join("vmlinuz-virt").display().to_string(),
@@ -1526,5 +1533,17 @@ async fn read_only_root_disks_are_views_mounted_ro() {
     assert!(d.snapshot && !d.read_only, "{d:?}");
     assert!(h.s.ckpt.overlay.is_none());
     assert!(h.s.ckpt.export_blocker.as_deref().unwrap().contains("read-only"));
+    // the initramfs changes before the next VMM start: no writable boot
+    std::fs::write(dir.join("initramfs.cpio.lz4"), b"another initramfs").unwrap();
+    h.open(1);
+    h.s.start_vm();
+    let errors: Vec<String> = h
+        .controller_frames()
+        .iter()
+        .filter(|f| f.t == "client_error")
+        .map(|f| Fields::of(&f.p).text("message").unwrap_or("").to_string())
+        .collect();
+    assert!(errors.iter().any(|e| e.contains("can no longer be shown")), "{errors:?}");
+    assert!(h.s.vm.child.is_none());
     std::fs::remove_dir_all(&dir).unwrap();
 }
