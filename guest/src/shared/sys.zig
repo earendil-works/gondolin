@@ -570,6 +570,97 @@ pub fn reapAny() ?WaitResult {
     }
 }
 
+/// The wait status of child `pid` once it has exited, without reaping it
+/// (`waitid(WNOWAIT)`): its pid, and so the number of the process group it
+/// leads, stays reserved until it is reaped.  Null while it runs.
+pub fn exitedChild(pid: pid_t) ?u32 {
+    var info: linux.siginfo_t = undefined;
+    @memset(std.mem.asBytes(&info), 0);
+    while (true) {
+        const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return null,
+        }
+    }
+    const fields = info.fields.common;
+    if (fields.first.piduid.pid == 0) return null;
+    const value: u32 = @bitCast(fields.second.sigchld.status);
+    // the raw wait status `wait4(2)` would report
+    return switch (@as(linux.CLD, @fromBackingInt(@intCast(info.code)))) {
+        .EXITED => (value & 0xff) << 8,
+        .KILLED => value & 0x7f,
+        .DUMPED => (value & 0x7f) | 0x80,
+        else => null,
+    };
+}
+
+/// Reap child `pid` if it has exited; its wait status, or null.
+pub fn reapPid(pid: pid_t) ?u32 {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.wait4(pid, &status, W.NOHANG, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return if (rc == 0) null else @bitCast(status),
+            .INTR => continue,
+            else => return null,
+        }
+    }
+}
+
+/// The children of this process (`/proc/self/task/<tid>/children`: as PID 1
+/// also the orphans re-parented to it) into `out`; null when the kernel
+/// does not provide the file.
+pub fn children(out: []pid_t) ?[]pid_t {
+    var path_buf: [64]u8 = undefined;
+    const tid = linux.gettid();
+    const path = std.mem.printSentinel(&path_buf, "/proc/self/task/{d}/children", .{tid}, 0) catch return null;
+    const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
+    defer close(fd);
+    var buf: [16 * 1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = read(fd, buf[len..]) catch return null;
+        if (n == 0) break;
+        len += n;
+    }
+    var count: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, buf[0..len], ' ');
+    while (it.next()) |word| {
+        if (count == out.len) break;
+        out[count] = std.fmt.parseInt(pid_t, std.mem.trim(u8, word, " \n"), 10) catch continue;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// Whether process group `pgid` has a member that is not a zombie (zombies
+/// count for `kill(-pgid, 0)`, but they will never end on their own and
+/// nothing reaches them).  Falls back to `kill(-pgid, 0)` without `/proc`.
+pub fn groupHasLiveMembers(pgid: pid_t) bool {
+    var dir = DirIterator.open("/proc") catch return groupExists(pgid);
+    defer dir.deinit();
+    var path_buf: [64]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    while (dir.next()) |entry| {
+        const pid = std.fmt.parseInt(pid_t, entry.name, 10) catch continue;
+        const path = std.mem.printSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch continue;
+        const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch continue;
+        const n = read(fd, &buf) catch 0;
+        close(fd);
+        // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens
+        const stat = buf[0..n];
+        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+        var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
+        const state = fields.next() orelse continue;
+        _ = fields.next() orelse continue; // ppid
+        const pgrp = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
+        if (pgrp == pgid and state[0] != 'Z' and state[0] != 'X') return true;
+    }
+    return false;
+}
+
 /// Block until `pid` exits and reap it.
 pub fn waitPid(pid: pid_t) u32 {
     var status: i32 = 0;

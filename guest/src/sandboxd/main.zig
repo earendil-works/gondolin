@@ -176,17 +176,36 @@ const Daemon = struct {
         return timeout;
     }
 
-    /// Reap every exited child.  Unknown pids are orphans re-parented to us.
+    /// Handle exited children.  A command's exit is recorded but the
+    /// child is kept as a zombie until its session ends, so its pid (and
+    /// the number of its process group) names nothing else while signals may
+    /// still be sent to it; every other child (orphans re-parented to us) is
+    /// reaped.  Without `/proc/self/task/<tid>/children` everything is
+    /// reaped at once, commands included.
     fn reapChildren(self: *Daemon) void {
         sys.drainSignalfd(self.sigchld_fd);
         const now = sys.monotonicMs();
-        while (sys.reapAny()) |child| {
-            for (self.sessions.values()) |session| {
-                if (session.pid == child.pid and session.status == null) {
-                    session.onExit(child.status, now);
-                    break;
+        var buf: [4096]sys.pid_t = undefined;
+        const kids = sys.children(&buf) orelse {
+            while (sys.reapAny()) |child| {
+                for (self.sessions.values()) |session| {
+                    if (session.pid == child.pid and session.status == null) {
+                        session.onExit(child.status, false, now);
+                        break;
+                    }
                 }
             }
+            return;
+        };
+        for (self.sessions.values()) |session| {
+            if (session.status != null) continue;
+            if (sys.exitedChild(session.pid)) |status| session.onExit(status, true, now);
+        }
+        kids: for (kids) |pid| {
+            for (self.sessions.values()) |session| {
+                if (session.pid == pid) continue :kids;
+            }
+            _ = sys.reapPid(pid);
         }
     }
 

@@ -32,6 +32,9 @@ pub const max_output_credit: usize = 16 * 1024 * 1024;
 pub const output_chunk: usize = 8 * 1024;
 /// PTY: how long output is still drained after the child exited, in `ms`
 pub const pty_exit_grace_ms: u64 = 250;
+/// how often a hung-up session checks whether its group still has a live
+/// member, in `ms`
+pub const group_check_interval_ms: u64 = 100;
 /// PTY: how many bytes are still drained after the child exited, in `bytes`
 pub const pty_exit_drain_bytes: usize = 64 * 1024;
 
@@ -79,11 +82,21 @@ pub const Session = struct {
     stdin_inflight: usize = 0,
     /// credit to announce with the next `stdin_window` in `bytes`
     stdin_grant: usize = 0,
-    /// raw wait status once the child has been reaped
+    /// raw wait status once the child has exited
     status: ?u32 = null,
-    /// the client went away (`exec_hangup`): done only once the process
-    /// group is empty
+    /// the exited child is still a zombie (kept until the session ends: its
+    /// pid, and so its process group's number, cannot name anything else
+    /// meanwhile); false once reaped, or when it was reaped at its exit
+    /// (kernels without `/proc/<pid>/task/<tid>/children`)
+    zombie: bool = false,
+    /// the client went away (`exec_hangup`): done only once no process of
+    /// its group is alive, or after the SIGKILL
     hung_up: bool = false,
+    /// SIGKILL sent after the hang-up: the group no longer counts
+    killed: bool = false,
+    /// next check of a hung-up session's group (monotonic `ms`): a member
+    /// that ends gives no event here
+    group_check_ms: ?u64 = null,
     /// pty: monotonic deadline after which the master is closed, in `ms`
     exit_deadline_ms: ?u64 = null,
     /// pty: output bytes still accepted after the child exited
@@ -94,6 +107,14 @@ pub const Session = struct {
         self.closeOutput(&self.stderr);
         self.closeStdin();
         self.stdin_queue.deinit(self.gpa);
+        self.reap();
+    }
+
+    /// Reaps the kept zombie (the session ends: its number is free again).
+    pub fn reap(self: *Session) void {
+        if (!self.zombie) return;
+        self.zombie = false;
+        _ = sys.reapPid(self.pid);
     }
 
     /// Whether the session is finished: the child was reaped and all output
@@ -101,9 +122,16 @@ pub const Session = struct {
     /// process group is empty (a member that ignores SIGHUP keeps it until
     /// the SIGKILL; the group's number stays allocated while it has members,
     /// so it names no other group meanwhile).
-    pub fn isDone(self: *const Session) bool {
+    pub fn isDone(self: *Session) bool {
         if (self.status == null or self.stdout.fd != null or self.stderr.fd != null) return false;
-        return !(self.hung_up and self.pid > 0 and sys.groupExists(self.pid));
+        if (!self.hung_up or self.killed or self.pid <= 0) return true;
+        // a reaped child's group may be another one by now: not waited for
+        if (!self.zombie) return true;
+        if (sys.groupHasLiveMembers(self.pid)) {
+            self.group_check_ms = sys.monotonicMs() + group_check_interval_ms;
+            return false;
+        }
+        return true;
     }
 
     pub fn termination(self: *const Session) protocol.ExecResponse {
@@ -118,8 +146,11 @@ pub const Session = struct {
 
     /// Next deadline relevant for the poll timeout (monotonic `ms`).
     pub fn deadline(self: *const Session) ?u64 {
-        if (self.stdout.fd == null) return null;
-        return self.exit_deadline_ms;
+        const pty: ?u64 = if (self.stdout.fd == null) null else self.exit_deadline_ms;
+        const group = self.group_check_ms;
+        if (pty == null) return group;
+        if (group == null) return pty;
+        return @min(pty.?, group.?);
     }
 
     // -- event loop integration ------------------------------------------
@@ -187,9 +218,11 @@ pub const Session = struct {
         }
     }
 
-    /// The child was reaped with wait status `status`.
-    pub fn onExit(self: *Session, status: u32, now_ms: u64) void {
+    /// The child exited with wait status `status`; `zombie`: it is not
+    /// reaped yet (it stays a zombie until the session ends).
+    pub fn onExit(self: *Session, status: u32, zombie: bool, now_ms: u64) void {
         self.status = status;
+        self.zombie = zombie;
         // Other processes (e.g. background jobs) may keep the pty slave open
         // forever, so after the main process exits only drain what is
         // already buffered for a short while.
@@ -199,8 +232,12 @@ pub const Session = struct {
         }
     }
 
-    /// Enforce the pty post-exit drain limits.
+    /// Enforce the pty post-exit drain limits (a due group check needs no
+    /// action here: `isDone` makes it).
     pub fn checkDeadline(self: *Session, now_ms: u64) void {
+        if (self.group_check_ms) |at| {
+            if (now_ms >= at) self.group_check_ms = null;
+        }
         const deadline_ms = self.exit_deadline_ms orelse return;
         if (self.stdout.fd != null and (now_ms >= deadline_ms or self.exit_drain_left == 0)) {
             self.closeOutput(&self.stdout);
@@ -259,15 +296,23 @@ pub const Session = struct {
     /// child may not have called `setsid` yet, so there is no such group: the
     /// child itself gets the signal then (it has started nothing yet), but only
     /// while it is not reaped (its pid could name another process after).
-    /// Signals for a command that is already gone are ignored. A SIGKILL after
-    /// a hang-up also stops reading the command's output: a process outside
-    /// its group that still holds the pipes no longer keeps the exec open.
+    /// The child is kept as a zombie until the session ends, so its group's
+    /// number names no other group meanwhile; where it had to be reaped at
+    /// its exit, its group is no longer signalled from then on. Signals for a
+    /// command that is already gone are ignored. A SIGKILL after a hang-up
+    /// also stops reading the command's output: a process outside its group
+    /// that still holds the pipes no longer keeps the exec open.
     pub fn signal(self: *Session, signo: u32) error{InvalidSignal}!void {
         if (signo == 0 or signo > 64) return error.InvalidSignal;
         if (self.pid <= 0) return;
         const sig: sys.SIG = @fromBackingInt(@intCast(signo));
-        if (!sys.killGroup(self.pid, sig) and self.status == null) sys.kill(self.pid, sig);
+        if (self.status == null) {
+            if (!sys.killGroup(self.pid, sig)) sys.kill(self.pid, sig);
+        } else if (self.zombie) {
+            _ = sys.killGroup(self.pid, sig);
+        }
         if (self.hung_up and signo == 9) {
+            self.killed = true;
             self.closeOutput(&self.stdout);
             self.closeOutput(&self.stderr);
         }

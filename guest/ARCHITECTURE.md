@@ -383,18 +383,23 @@ the session.  Messages for that id afterwards get `unknown_id`.
 the group, in both modes.  Right after the fork the group may not exist yet
 (the child has not called `setsid`): then the child itself gets the signal,
 but only while it is not reaped (its pid could name another process
-after).  A group that is already gone is ignored; a signal outside 1–64 →
+after).  Once the child is reaped the group is signalled only while it is
+known to be the command's: it is checked at the reap, at each signal and
+every second while the session lasts, and once seen empty it is never
+signalled again (its number is free then and may come round for another
+group; it cannot while the group has members).  A group that is already
+gone is ignored; a signal outside 1–64 →
 `error{id, "invalid_request", "invalid signal"}`; finished sessions →
 `unknown_id`.  The session then completes as usual and reports the signal in
 `exec_response` if it killed the command.  A SIGKILL after an `exec_hangup`
 also closes the session's output pipes.
 
 **exec_hangup** (the exec's client went away) closes the session's stdin
-(not a pty's), sends SIGHUP to its process group and marks it hung up: it
-then completes only once its process group is empty (`kill(-pid, 0)` →
-`ESRCH`; the group's number stays allocated while it has members, so it
-names no other group), so a member that ignores SIGHUP keeps it until the
-host's SIGKILL.
+(not a pty's), sends SIGHUP to its process group and marks it hung up: until
+the host's SIGKILL it completes only once its process group is empty
+(`kill(-pid, 0)` → `ESRCH`), so a member that ignores SIGHUP keeps it until
+then. After the SIGKILL the group no longer counts (a zombie whose parent
+left the group would otherwise keep it forever).
 
 ### 4.5 File operations
 
