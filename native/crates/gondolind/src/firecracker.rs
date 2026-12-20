@@ -460,6 +460,24 @@ pub fn guest_deadline_message(secs: u64) -> String {
 /// Longest `virtio_mmio.device=<size>@<address>:<irq>` argument Firecracker
 /// adds per device on x86_64, with its space, in `bytes`
 const MMIO_ARG_BYTES: usize = 48;
+/// What Firecracker adds to the line on every architecture: ` pci=off`
+/// (PCI is not enabled here), in `bytes`
+const FIXED_ARG_BYTES: usize = 8;
+/// What Firecracker adds on aarch64 when the line names a console: an
+/// ` earlycon=uart,mmio,0x…` argument, in `bytes`
+const EARLYCON_ARG_BYTES: usize = 32;
+
+/// Bytes Firecracker adds to a kernel command line `boot_args` for a VM
+/// with `devices` MMIO devices (root disk, NIC, vsock, entropy).
+fn firecracker_reserve(boot_args: &str, devices: usize) -> usize {
+    let mmio = if cfg!(target_arch = "x86_64") { devices * MMIO_ARG_BYTES } else { 0 };
+    let earlycon = if cfg!(target_arch = "aarch64") && boot_args.contains("console=") {
+        EARLYCON_ARG_BYTES
+    } else {
+        0
+    };
+    FIXED_ARG_BYTES + mmio + earlycon
+}
 
 /// The Firecracker configuration file for `vm` (after `rootdisk::prepare_raw`).
 pub fn config(vm: &VmConfig, args: &ConfigArgs<'_>) -> Result<Value, String> {
@@ -473,8 +491,9 @@ pub fn config(vm: &VmConfig, args: &ConfigArgs<'_>) -> Result<Value, String> {
     }
     // the line as the kernel gets it; on x86_64 Firecracker adds a
     // `virtio_mmio.device=…` argument per device (root disk, NIC, vsock)
-    let devices = vm.root_disk.is_some() as usize + args.tap.is_some() as usize + 1;
-    let reserve = if cfg!(target_arch = "x86_64") { devices * MMIO_ARG_BYTES } else { 0 };
+    // root disk, NIC, vsock and the entropy device (always configured)
+    let devices = vm.root_disk.is_some() as usize + args.tap.is_some() as usize + 2;
+    let reserve = firecracker_reserve(&boot_args, devices);
     crate::bootcfg::check_cmdline(&boot_args, reserve)?;
     let mut boot = gondolin_wire::value!({
         "kernel_image_path": vm.kernel_path.clone(),
@@ -990,7 +1009,12 @@ mod tests {
         let mut vm = vm();
         vm.root_disk.as_mut().unwrap().snapshot = true;
         let added = format!(" {VSOCK_APPEND} {OVERLAY_APPEND}").len();
-        let reserve = if cfg!(target_arch = "x86_64") { 3 * MMIO_ARG_BYTES } else { 0 };
+        // disk, NIC, vsock, entropy and ` pci=off` (no console: no earlycon)
+        let reserve = firecracker_reserve("", 4);
+        assert!(reserve >= FIXED_ARG_BYTES);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(firecracker_reserve("console=ttyS0", 4), reserve + EARLYCON_ARG_BYTES);
+        }
         let fits = "x".repeat(crate::bootcfg::MAX_KERNEL_CMDLINE - added - reserve);
         assert!(config(&vm, &ConfigArgs { append: &fits, ..args(&uds) }).is_ok());
         let long = format!("{fits}y");
