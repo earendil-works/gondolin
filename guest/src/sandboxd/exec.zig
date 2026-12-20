@@ -314,7 +314,7 @@ pub const Session = struct {
     /// this also reaches the processes it started). Right after the fork the
     /// child may not have called `setsid` yet, so there is no such group: the
     /// child itself gets the signal then (it has started nothing yet), but only
-    /// while it is not reaped (its pid could name another process after).
+    /// while it has not exited (its pid could name another process after).
     /// The child is kept as a zombie until the session ends, so its group's
     /// number names no other group meanwhile; where it had to be reaped at
     /// its exit, its group is no longer signalled from then on. Signals for a

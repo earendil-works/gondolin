@@ -698,7 +698,8 @@ fn taskCount(pid: pid_t) usize {
     var dir = DirIterator.open(path.ptr) catch return 0;
     defer dir.deinit();
     var count: usize = 0;
-    while (dir.next()) |_| count += 1;
+    // a listing that fails part way: unknown, as if it could not be read
+    while (dir.nextChecked() catch return 0) |_| count += 1;
     return count;
 }
 
