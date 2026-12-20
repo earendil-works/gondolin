@@ -4,6 +4,25 @@ This page lists what you may have to change when upgrading Gondolin. The full
 list of changes is in the
 [changelog](https://github.com/earendil-works/gondolin/blob/main/CHANGELOG.md).
 
+## Upgrading from 0.15
+
+### krun Without a Network
+
+A krun VM without a network (`sandbox.netEnabled: false`) got the host's
+network through libkrun's TSI with the runner packages up to 0.15.0. Such a
+VM is now refused instead of booted when:
+
+- the krun runner lacks the `no-tsi` capability (`gondolin-krun-runner
+  --capabilities`; a runner from the 0.15.0 packages reports `--version`
+  0.2.0, a current one 0.3.0): rebuild a custom or pinned runner with
+  `make krun-runner`, or drop `sandbox.krunRunnerPath` /
+  `GONDOLIN_KRUN_RUNNER` to use the bundled one;
+- the daemon does not announce `krun.no_tsi` (an older `gondolind`, for
+  example on a remote machine or through `GONDOLIN_NATIVE_BIN`): upgrade
+  `gondolind` there too.
+
+VMs with a network device are not affected.
+
 ## Upgrading from 0.14
 
 This release replaces the in-process TypeScript engine with the Gondolin

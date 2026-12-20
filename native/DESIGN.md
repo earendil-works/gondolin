@@ -624,7 +624,8 @@ EOF on a pipe from the daemon). `configure` carries:
   device is added and which turns the guest's inet sockets into unmediated
   sockets of the runner. For a VM without a network device the daemon
   refuses runners that lack the `no-tsi` capability (`--capabilities`, probed
-  with a 5 s bound) and starts the runner with `--config-no-tsi <path>`, an
+  in a process group of its own, 5 s for its exit and output; a failed probe
+  refuses the start without being cached) and starts the runner with `--config-no-tsi <path>`, an
   argument older runners reject, so a runner swapped after the probe cannot
   boot it with TSI either. `hello.features` lists `krun.no_tsi`, and the TS
   controller refuses a krun VM without a network on a daemon that lacks it
