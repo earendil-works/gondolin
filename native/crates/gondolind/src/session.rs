@@ -818,6 +818,10 @@ impl Session {
                 jailer = crate::jailer::settings(&cfg.vm)?;
                 self.disk_lock = None;
                 self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
+                // the file the lock is for, not what its name names later
+                if let (Some(lock), Some(disk)) = (&self.disk_lock, cfg.vm.root_disk.as_mut()) {
+                    disk.path = lock.disk().display().to_string();
+                }
                 crate::rootdisk::prepare_raw(&mut cfg.vm, &dir.0)?;
                 self.ckpt.overlay = None;
                 self.ckpt.export_blocker = Some(
@@ -828,6 +832,10 @@ impl Session {
                 // before anything touches the disk (growing it included)
                 self.disk_lock = None;
                 self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
+                // the file the lock is for, not what its name names later
+                if let (Some(lock), Some(disk)) = (&self.disk_lock, cfg.vm.root_disk.as_mut()) {
+                    disk.path = lock.disk().display().to_string();
+                }
                 self.ckpt.overlay = crate::rootdisk::prepare(
                     &mut cfg.vm,
                     &dir.0,
@@ -1458,6 +1466,10 @@ impl Session {
         }
         if self.runtime.is_none() {
             return Err(StartError::Fatal("session is not started".into()));
+        }
+        // the VMM opens the disk by its path: still the locked file?
+        if let Some(lock) = &self.disk_lock {
+            lock.check().map_err(StartError::Fatal)?;
         }
         self.cancel_idle_pause();
         self.idle.reset_for_start();

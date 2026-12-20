@@ -266,6 +266,10 @@ fn rebase_checkpoint(checkpoint: &Path, rootfs: &Path, format: Format) -> Result
 pub struct DiskLock {
     file: std::fs::File,
     path: PathBuf,
+    /// the disk's real path
+    disk: PathBuf,
+    /// the disk's device and inode when it was locked
+    identity: (u64, u64),
 }
 
 impl Drop for DiskLock {
@@ -295,14 +299,6 @@ pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
         return Ok(None);
     }
     let path = Path::new(&disk.path);
-    let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    let real = std::fs::canonicalize(path)
-        .map_err(|e| format!("cannot resolve root disk {}: {e}", path.display()))?;
-    let lock_path =
-        real.with_file_name(format!(".gondolin-disk-{}-{}.lock", meta.dev(), meta.ino()));
     let writer = !disk.read_only && !disk.snapshot;
     let op = if writer { libc::LOCK_EX } else { libc::LOCK_SH };
     // a writable disk needs the lock; a read-only one goes without it
@@ -321,6 +317,17 @@ pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
     };
     let mut attempts = 0;
     loop {
+        // resolved afresh on each attempt: the file the lock is keyed on is
+        // the one the VM gets (see `DiskLock::disk`)
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot open root disk {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        let real = std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot resolve root disk {}: {e}", path.display()))?;
+        let lock_path =
+            real.with_file_name(format!(".gondolin-disk-{}-{}.lock", meta.dev(), meta.ino()));
         let created = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -371,12 +378,59 @@ pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
             }
             return cannot(format!("flock {}: {e}", lock_path.display()));
         }
-        // the last holder may have removed the file meanwhile: lock the
-        // one that is there
+        // the last holder may have removed the lock file meanwhile, and the
+        // disk's name may name another file by now (a symlink repointed
+        // while this waited): lock what is there, for the file there
         let current = std::fs::symlink_metadata(&lock_path).ok();
         let held = file.metadata().map_err(|e| e.to_string())?;
-        if current.is_some_and(|m| m.dev() == held.dev() && m.ino() == held.ino()) {
-            return Ok(Some(DiskLock { file, path: lock_path }));
+        let same_lock = current.is_some_and(|m| m.dev() == held.dev() && m.ino() == held.ino());
+        let same_disk = std::fs::canonicalize(path).ok().as_deref() == Some(real.as_path())
+            && std::fs::metadata(&real)
+                .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino());
+        if same_lock && same_disk {
+            return Ok(Some(DiskLock {
+                file,
+                path: lock_path,
+                disk: real,
+                identity: (meta.dev(), meta.ino()),
+            }));
+        }
+        if !same_disk {
+            // let go (the drop removes a lock file nobody else holds) and
+            // start over with the file the name names now
+            drop(DiskLock {
+                file,
+                path: lock_path,
+                disk: real,
+                identity: (meta.dev(), meta.ino()),
+            });
+            attempts += 1;
+            if attempts > LOCK_RETRIES {
+                return Err(format!(
+                    "root disk {} keeps changing while it is being locked",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+impl DiskLock {
+    /// The disk this lock is for: the file's real path (attach this one).
+    pub fn disk(&self) -> &Path {
+        &self.disk
+    }
+
+    /// Fails when the disk's path no longer names the locked file (it was
+    /// replaced): a VMM must not open another file under this lock.
+    pub fn check(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&self.disk) {
+            Ok(m) if (m.dev(), m.ino()) == self.identity => Ok(()),
+            _ => Err(format!(
+                "root disk {} was replaced while its VM had it locked",
+                self.disk.display()
+            )),
         }
     }
 }
@@ -1053,6 +1107,48 @@ mod tests {
         assert!(lock.exists(), "another reader still holds it");
         drop(r2);
         assert!(!lock.exists());
+    }
+
+    /// A name repointed while its lock was contended: the lock taken is the
+    /// one for the file the name names once it gets it, and the VM is given
+    /// exactly that file; a file replaced under its locked path is caught.
+    #[test]
+    fn locks_follow_the_file_the_vm_gets() {
+        let t = TempDir::new("lockswap");
+        let a = t.0.join("a.raw");
+        let b = t.0.join("b.raw");
+        std::fs::write(&a, vec![0u8; 4096]).unwrap();
+        std::fs::write(&b, vec![1u8; 4096]).unwrap();
+        let current = t.0.join("current.raw");
+        std::os::unix::fs::symlink(&a, &current).unwrap();
+        let vm = |path: &Path| VmConfig {
+            root_disk: Some(RootDisk { read_only: false, ..disk(None, path, "raw") }),
+            ..crate::tests::test_vm()
+        };
+        let holder = lock_own_disk(&vm(&a)).unwrap().unwrap();
+        // while the waiter waits for A's lock, the name moves to B and A's
+        // holder lets go
+        let swap = {
+            let (current, b) = (current.clone(), b.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let tmp = current.with_extension("tmp");
+                std::os::unix::fs::symlink(&b, &tmp).unwrap();
+                std::fs::rename(&tmp, &current).unwrap();
+                drop(holder);
+            })
+        };
+        let waiter = lock_own_disk(&vm(&current)).unwrap().unwrap();
+        swap.join().unwrap();
+        assert_eq!(waiter.disk(), std::fs::canonicalize(&b).unwrap());
+        // B is taken: nobody else writes it
+        let err = lock_own_disk(&vm(&b)).unwrap_err();
+        assert!(err.contains("in use by another VM"), "{err}");
+        assert!(waiter.check().is_ok());
+        // B replaced under its path: the next VMM start is refused
+        std::fs::remove_file(&b).unwrap();
+        std::fs::write(&b, vec![2u8; 4096]).unwrap();
+        assert!(waiter.check().unwrap_err().contains("replaced"));
     }
 
     /// Where the lock file cannot be made (a directory nobody may write
