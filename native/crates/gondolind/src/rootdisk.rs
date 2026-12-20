@@ -91,15 +91,19 @@ impl Overlay {
     /// Collapses the chain and moves the disk to `dest`, replacing it
     /// atomically (a rename; across filesystems a copy to a temporary file
     /// next to `dest`, synced, then renamed): a local checkpoint export.
-    /// `dest` may be the checkpoint the session was resumed from. Returns
-    /// the size in `bytes`.
-    pub fn export_to(&self, dest: &Path) -> Result<u64, String> {
+    /// `dest` may be the checkpoint the session was resumed from. `replaces`
+    /// names the file a caller moves `dest` onto afterwards (a temporary
+    /// `dest`): neither may be a file the collapsed disk is backed by.
+    /// Returns the size in `bytes`.
+    pub fn export_to(&self, dest: &Path, replaces: Option<&Path>) -> Result<u64, String> {
         self.collapse()?;
-        if qcow2::backing_path(&self.path)?.is_some_and(|b| same_file(&b, dest)) {
-            return Err(format!(
-                "cannot checkpoint: rebased overlay still points to destination checkpoint path ({})",
-                dest.display()
-            ));
+        for target in std::iter::once(dest).chain(replaces) {
+            if qcow2::backing_chain(&self.path)?.iter().any(|(b, _)| same_file(b, target)) {
+                return Err(format!(
+                    "cannot checkpoint: the root disk is backed by {} (the checkpoint's destination), which the checkpoint would replace",
+                    target.display()
+                ));
+            }
         }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
@@ -815,7 +819,7 @@ mod tests {
         vm.root_disk = Some(disk(Some("checkpoint"), &rootfs, "raw"));
         let overlay = prepare(&mut vm, &session, true, Some(&x)).unwrap().unwrap();
         write(&overlay.path, 2, 0x33);
-        overlay.export_to(&x).unwrap();
+        overlay.export_to(&x, None).unwrap();
         assert!(!overlay.path.exists());
         assert_eq!(qcow2::backing_path(&x).unwrap(), Some(rootfs.clone()));
         let got = content(&x);
@@ -835,6 +839,34 @@ mod tests {
         );
     }
 
+    /// The controller's own qcow2 disk on a raw backing file, exported to a
+    /// temporary name that then replaces that backing file: refused before
+    /// anything moved (the rename would destroy the backing file).
+    #[test]
+    fn a_checkpoint_never_replaces_its_own_backing_file() {
+        let t = TempDir::new("ownbacking");
+        let raw = t.0.join("myroot.raw");
+        std::fs::write(&raw, vec![0x11u8; 4 * 65536]).unwrap();
+        let d = t.0.join("d.qcow2");
+        qcow2::create_overlay(&d, raw.to_str().unwrap(), Format::Raw, None).unwrap();
+        write(&d, 1, 0x22);
+        let session = t.0.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut vm = crate::tests::test_vm();
+        vm.root_disk = Some(RootDisk { read_only: false, ..disk(None, &d, "qcow2") });
+        let overlay = prepare(&mut vm, &session, true, None).unwrap().unwrap();
+        let partial = t.0.join(".myroot.raw.partial-1-x");
+        let err = overlay.export_to(&partial, Some(&raw)).unwrap_err();
+        assert!(err.contains("is backed by"), "{err}");
+        assert!(d.exists() && !partial.exists());
+        assert_eq!(std::fs::metadata(&raw).unwrap().len(), 4 * 65536);
+        // named directly too
+        assert!(overlay.export_to(&raw, None).unwrap_err().contains("is backed by"));
+        assert_eq!(std::fs::read(&raw).unwrap(), vec![0x11u8; 4 * 65536]);
+        // another destination is fine
+        overlay.export_to(&t.0.join("elsewhere.qcow2"), Some(&t.0.join("x.qcow2"))).unwrap();
+    }
+
     #[test]
     fn standalone_checkpoints_can_be_checkpointed_again() {
         let t = TempDir::new("standalone");
@@ -849,7 +881,7 @@ mod tests {
         let overlay = prepare(&mut vm, &t.0, true, Some(&x)).unwrap().unwrap();
         write(&overlay.path, 3, 0x55);
         let y = t.0.join("y.qcow2");
-        overlay.export_to(&y).unwrap();
+        overlay.export_to(&y, None).unwrap();
         // standalone again: X's data copied, no backing file
         assert_eq!(qcow2::backing_path(&y).unwrap(), None);
         let got = content(&y);

@@ -624,6 +624,8 @@ export class NativeSandboxServer extends EventEmitter {
    */
   async exportCheckpoint(
     destination: string,
+    /** the file `destination` is moved onto afterwards (never the disk's backing file) */
+    replaces?: string,
   ): Promise<{ buildId: string | null }> {
     const transport = this.requireTransport();
     const buildIdOf = (result: Record<string, unknown> | undefined) => ({
@@ -633,6 +635,7 @@ export class NativeSandboxServer extends EventEmitter {
       return buildIdOf(
         await transport.request("checkpoint_export", {
           path: path.resolve(destination),
+          ...(replaces ? { replaces: path.resolve(replaces) } : {}),
         }),
       );
     }

@@ -2660,23 +2660,29 @@ fi
     };
     let exported: { buildId: string | null };
     try {
-      exported = await server.exportCheckpoint(partial);
+      exported = await server.exportCheckpoint(partial, resolvedCheckpointPath);
     } catch (err) {
       throw keepOrRemove(err);
     }
     // the disk is gone: never delete the checkpoint on close
     this.deleteOnClosePath = null;
-    if (options.keepSessionIpc) {
-      await this.closeSingleflight.run(() =>
-        this.closeInternal({
-          keepSessionIpc: true,
-          keepSessionRegistration: true,
-        }),
-      );
-    } else {
-      // not close(): it waits for this checkpoint
-      this.closed = true;
-      await this.closeSingleflight.run(() => this.closeInternal());
+    // a failed shutdown (a VFS provider's close, say) still says where the
+    // disk is
+    try {
+      if (options.keepSessionIpc) {
+        await this.closeSingleflight.run(() =>
+          this.closeInternal({
+            keepSessionIpc: true,
+            keepSessionRegistration: true,
+          }),
+        );
+      } else {
+        // not close(): it waits for this checkpoint
+        this.closed = true;
+        await this.closeSingleflight.run(() => this.closeInternal());
+      }
+    } catch (err) {
+      throw keepOrRemove(err);
     }
     const guestAssetBuildId = localManifest?.buildId ?? exported.buildId;
     if (!guestAssetBuildId) {

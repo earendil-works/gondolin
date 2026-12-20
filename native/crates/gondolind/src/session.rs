@@ -245,8 +245,9 @@ pub(crate) enum AfterStop {
     Start,
     /// answer `shutdown` and exit
     Shutdown { id: u64 },
-    /// export the root disk overlay (`checkpoint_export`; to `dest`, else streamed)
-    Export { id: u64, dest: Option<PathBuf> },
+    /// export the root disk overlay (`checkpoint_export`; to `dest`, with
+    /// the file it then replaces, else streamed)
+    Export { id: u64, dest: Option<(PathBuf, Option<PathBuf>)> },
 }
 
 /// The session.
@@ -1764,7 +1765,7 @@ impl Session {
         self.vm.child.is_none() && self.vm.stop_waiters.contains_key(&self.vm.generation)
     }
 
-    pub(crate) fn add_export_waiter(&mut self, id: u64, dest: Option<PathBuf>) {
+    pub(crate) fn add_export_waiter(&mut self, id: u64, dest: Option<(PathBuf, Option<PathBuf>)>) {
         self.add_stop_waiter(AfterStop::Export { id, dest });
     }
 

@@ -193,6 +193,8 @@ impl Session {
                     );
                     return;
                 }
+                let replaces = Fields::of(&msg.p).text("replaces").map(PathBuf::from);
+                let dest = dest.map(|d| (d, replaces));
                 self.ckpt.exported = true;
                 // also wait for a VMM that is already stopping (a restart or
                 // lifecycle shutdown in flight) before touching its disk
@@ -208,7 +210,7 @@ impl Session {
 
     /// Collapses the root disk's chain and moves it to `dest`, or streams it
     /// to the controller (VM stopped).
-    pub(crate) fn export_overlay(&mut self, id: u64, dest: Option<PathBuf>) {
+    pub(crate) fn export_overlay(&mut self, id: u64, dest: Option<(PathBuf, Option<PathBuf>)>) {
         let Some(overlay) = self.ckpt.overlay.clone() else {
             self.ctl.reply_err(CHECKPOINT_EXPORT, id, "invalid_state", "no overlay");
             return;
@@ -222,10 +224,12 @@ impl Session {
         let build_id = self.ckpt.image_build_id.clone();
         tokio::spawn(async move {
             let res = crate::panics::CatchUnwind::new(async {
-                if let Some(dest) = dest {
-                    return tokio::task::spawn_blocking(move || overlay.export_to(&dest))
-                        .await
-                        .map_err(|e| format!("cannot checkpoint: {e}"))?;
+                if let Some((dest, replaces)) = dest {
+                    return tokio::task::spawn_blocking(move || {
+                        overlay.export_to(&dest, replaces.as_deref())
+                    })
+                    .await
+                    .map_err(|e| format!("cannot checkpoint: {e}"))?;
                 }
                 // collapse a resumed checkpoint's chain onto the rootfs
                 tokio::task::spawn_blocking(move || overlay.collapse())

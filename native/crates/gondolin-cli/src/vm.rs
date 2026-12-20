@@ -526,7 +526,12 @@ impl Vm {
             .engine
             .request_value(
                 "checkpoint_export",
-                gondolin_wire::value!({ "path": partial.display().to_string() }),
+                // the target must not be the disk's backing file: the
+                // rename below would replace it
+                gondolin_wire::value!({
+                    "path": partial.display().to_string(),
+                    "replaces": target.display().to_string(),
+                }),
             )
             .await
             .map_err(|e| e.message);
