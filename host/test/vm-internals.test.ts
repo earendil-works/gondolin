@@ -1121,6 +1121,56 @@ test("vm internals: a stopped VM without autoRestart fails implicit exec but can
   }
 });
 
+test("vm internals: a failed explicit restart does not let an implicit exec reboot a VM without autoRestart", async () => {
+  const { vm, cleanup } = makeVm({ autoStart: true, vfs: null });
+  try {
+    const sent: any[] = [];
+    let onMessage: ((data: any, isBinary: boolean) => void) | null = null;
+    (vm as any).server = {
+      start: async () => {},
+      connect: (m: any) => {
+        onMessage = m;
+        return { send: (msg: any) => sent.push(msg), close: () => {} };
+      },
+    };
+    await (vm as any).ensureConnection();
+    const status = (state: string) =>
+      onMessage!(JSON.stringify({ type: "status", state }), false);
+    const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const boots = () => sent.filter((m) => m.type === "boot").length;
+
+    let running = (vm as any).ensureRunning();
+    status("stopped");
+    await tick();
+    status("running");
+    await running;
+    status("stopped");
+    // vm.start() fails: the daemon reports it, the SDK retires the client
+    running = (vm as any).ensureRunning(true);
+    await tick();
+    assert.equal(boots(), 2);
+    status("starting");
+    status("stopped");
+    onMessage!(
+      JSON.stringify({
+        type: "error",
+        code: "sandbox_start_failed",
+        message: "cannot start the sandbox: spawn /gone: No such file",
+      }),
+      false,
+    );
+    await assert.rejects(running, /sandbox_start_failed/);
+    // a new client: an implicit exec still finds a stopped VM, not a reboot
+    await (vm as any).ensureConnection();
+    const implicit = (vm as any).ensureRunning(false);
+    status("stopped");
+    await assert.rejects(implicit, /sandbox is stopped/);
+    assert.equal(boots(), 2, "does not silently reboot");
+  } finally {
+    cleanup();
+  }
+});
+
 test("vm internals: ensureRunning throws when stopped and autoStart disabled", async () => {
   const { vm, cleanup } = makeVm({ autoStart: false, vfs: null });
   try {

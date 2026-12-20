@@ -158,3 +158,30 @@ test("the SDK's --version check of a local VMM is bounded and does not block", {
   fs.writeFileSync(vmm, "#!/bin/sh\necho 1.0\n", { mode: 0o755 });
   await checkVmmVersion(vmm, 500);
 });
+
+test("closing a VM during its --version check starts no daemon and ends the check", {
+  timeout: 30_000,
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cancel-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const vmm = path.join(dir, "qemu-system-aarch64");
+  // answers --version after 600 ms (as a slow disk might)
+  fs.writeFileSync(
+    vmm,
+    `#!/bin/sh\necho $$ > ${dir}/pid\nsleep 0.6\necho QEMU 9.0\n`,
+    { mode: 0o755 },
+  );
+  const vm = await VM.create({
+    sandbox: { vmm: "qemu", qemuPath: vmm, netEnabled: false },
+    vfs: null,
+  });
+  const started = vm.start().catch((err: Error) => err);
+  await new Promise((r) => setTimeout(r, 100));
+  await vm.close();
+  assert.match(String(await started), /cancelled|closed/);
+  await new Promise((r) => setTimeout(r, 1200));
+  const server = (vm as any).server;
+  assert.equal(server?.getDaemonPid?.() ?? null, null, "a daemon was started");
+  const pid = Number(fs.readFileSync(path.join(dir, "pid"), "utf8"));
+  assert.throws(() => process.kill(pid, 0), "the --version check still runs");
+});
