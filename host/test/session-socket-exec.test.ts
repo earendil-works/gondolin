@@ -381,15 +381,20 @@ for (const ownerName of ownerNames) {
       // refused by the daemon (rows 0; stdin to a command started without)
       c.send({ type: "pty_resize", id: 70, rows: 0, cols: 80 });
       c.send({ type: "stdin", id: 70, data: b64("x") });
-      for (let i = 0; i < 100 && c.errors.length < 2; i++) {
+      // and by the socket server: a snapshot under the command's id
+      c.send({ type: "snapshot", id: 70, path: "" });
+      for (let i = 0; i < 100 && c.errors.length < 3; i++) {
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.deepEqual(
-        c.errors.map((e) => [e.code, e.id]),
+        c.errors
+          .map((e) => [e.code, e.id, (e as { final?: boolean }).final])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
         [
-          ["invalid_request", 70],
-          ["stdin_disabled", 70],
-        ],
+          ["invalid_request", 70, false],
+          ["stdin_disabled", 70, false],
+          ["duplicate_id", 70, false],
+        ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
       );
       c.send({ type: "exec_signal", id: 70, signal: 15 });
       assert.equal((await c.waitResponse(70))?.signal, 15);
@@ -814,3 +819,75 @@ test("session socket (sdk owner, older daemon): no false final_errors, invalid s
     c.close();
   }
 });
+
+test("session socket (sdk owner): an escaped writer stops holding the exec once it ends, also on older images", {
+  skip,
+  timeout,
+}, async () => {
+  const o = await owner("sdk");
+  const c = await connect(o.socketPath);
+  // outside the command's group, writing to its stdout without pause:
+  // past the drain's allowance (older images) its credit comes slowly
+  c.send({
+    type: "exec",
+    id: 96,
+    cmd: "/bin/sh",
+    argv: ["-c", "setsid yes escaped-96 & sleep 1000"],
+    stdout_window: 65536,
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  c.close();
+  // the allowance runs out (16 MiB after the SIGKILL on older images)
+  await new Promise((r) => setTimeout(r, 4000));
+  await run(o.socketPath, "pkill -f 'yes escaped-9[6]' || true");
+  const text = await Promise.race([
+    o.readFile!("/etc/hostname"),
+    new Promise<string>((r) => setTimeout(() => r("timed out"), 6000)),
+  ]);
+  assert.notEqual(text, "timed out", "the exec still blocks file operations");
+});
+
+for (const vmm of ["krun", "qemu"] as const) {
+  test(`session socket (${vmm}, stalled guest): commands whose client left while it was stalled end`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const vm = await VM.create({ vfs: null, sandbox: { vmm } }).catch(
+      (err: Error) => err,
+    );
+    if (vm instanceof Error) return t.skip(`${vmm} unavailable: ${vm.message}`);
+    try {
+      try {
+        await vm.start();
+      } catch (err) {
+        return t.skip(`${vmm} unavailable: ${(err as Error).message}`);
+      }
+      const pid = vm.getHostPid();
+      if (!pid) return t.skip("no local VMM");
+      const { socketPath } = (await findSession(vm.id))!;
+      // the guest is held (the daemon's side of a slow boot: the hang-ups
+      // wait; the delayed-announcement path is covered by gondolind's unit
+      // tests)
+      process.kill(pid, "SIGSTOP");
+      try {
+        for (const n of [321, 322, 323]) {
+          const c = await connect(socketPath);
+          c.send({
+            type: "exec",
+            id: n,
+            cmd: "sleep",
+            argv: [String(n)],
+            stdin: true,
+          });
+          c.close();
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      } finally {
+        process.kill(pid, "SIGCONT");
+      }
+      assert.equal(await waitForCount(socketPath, "^sleep 32[123]", 0, 60), 0);
+    } finally {
+      await vm.close();
+    }
+  });
+}
