@@ -103,7 +103,8 @@ pub struct TmpfsSpec {
 /// sorted so parents are mounted before their children; `none` for none.
 pub fn tmpfs_append(mounts: &[TmpfsSpec]) -> String {
     let mut sorted: Vec<&TmpfsSpec> = mounts.iter().collect();
-    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    // as the SDK sorts them (JavaScript compares UTF-16 code units)
+    sorted.sort_by(|a, b| a.path.encode_utf16().cmp(b.path.encode_utf16()));
     let entries: Vec<String> = sorted
         .iter()
         .map(|m| {

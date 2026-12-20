@@ -192,8 +192,13 @@ fn tmpfs_list(v: &Json) -> Result<Vec<crate::args::TmpfsSpec>, String> {
         if !options.is_null() {
             for (key, value) in map_entries(options, &at, &["size", "mode"])? {
                 if key == "size" {
-                    let size = match value.as_integer() {
-                        Some(n) if n > 0 && n < (1i128 << 53) => n.to_string(),
+                    // a JSON number as JavaScript reads it (1024.0 and 1e3
+                    // are whole), else a string
+                    let number = value.as_integer().map(|n| n as f64).or_else(|| value.as_float());
+                    let size = match number {
+                        Some(n) if n.fract() == 0.0 && n > 0.0 && n < 9007199254740992.0 => {
+                            (n as i64).to_string()
+                        }
                         Some(_) => {
                             return Err(invalid(&format!("{at}.size"), "must be a positive size"));
                         }
@@ -461,6 +466,12 @@ pub async fn run(argv: Vec<String>) -> i32 {
         Ok(a) => a,
         Err(e) => return parse_failure(e, usage::SERVE),
     };
+    if args.detached_child {
+        // the acknowledgement pipe is this process's alone: not inherited by
+        // the VMM or its watchdog (dup2 cleared close-on-exec)
+        // SAFETY: fcntl on a descriptor `detach` gave this process
+        unsafe { libc::fcntl(DETACH_ACK_FD, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     let text_doc = match read_config(args.config.as_deref()) {
         Ok(t) => t,
         Err(e) => {
@@ -569,6 +580,13 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
         session.close().await;
         return 1;
     }
+    // a VM that stopped meanwhile is never reported ready
+    let exited = || session.vm.engine.state().borrow().exit.clone();
+    if let Some(exit) = exited() {
+        render_error(&format!("the VM stopped before serve was ready: {exit}"));
+        session.close().await;
+        return 1;
+    }
     let line = ready_line(&session);
     let state_file = args.state_file.as_deref().map(PathBuf::from);
     if let Some(path) = &state_file
@@ -614,6 +632,16 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
             }
             return 1;
         }
+        if let Some(exit) = exited() {
+            // the starting process returned with a line for a dead VM: the
+            // state file is gone, and this is the last word in the log
+            say!("gondolin serve: the VM stopped right after its handoff: {exit}");
+            session.close().await;
+            if let Some(path) = &state_file {
+                remove_state_file(path, &line);
+            }
+            return 1;
+        }
         // it has the line and stopped listening
         redirect_fd(0, None);
         redirect_fd(1, None);
@@ -643,17 +671,22 @@ async fn serve(args: &ServeArgs, prepared: configure::Prepared, label: String) -
                 say!("gondolin serve: the VM stopped: {exit}");
                 break 1;
             }
-            Either::Right(Either::Right(true)) => {
+            Either::Right(Either::Right(Ok(()))) => {
                 say!("gondolin serve: the session was snapshotted");
                 break 0;
             }
             // refused before the VM stopped (else the stop ends serve next)
-            Either::Right(Either::Right(false)) => {
-                say!("gondolin serve: a snapshot failed");
+            Either::Right(Either::Right(Err(e))) => {
+                say!("gondolin serve: a snapshot failed: {e}");
             }
             Either::Right(Either::Left(sig)) if session.is_snapshotting() => {
                 say!("gondolin serve: stopping once the snapshot is answered (signal {sig})");
-                break wait_snapshot(&session, &mut stop).await;
+                let code = wait_snapshot(&session, &mut stop).await;
+                // refused before the VM stopped: an ordinary stop after all
+                if code != 0 && exited().is_none() {
+                    break if sync_guest(&session).await { 0 } else { 1 };
+                }
+                break code;
             }
             Either::Right(Either::Left(sig)) => {
                 say!("gondolin serve: stopping (signal {sig})");
@@ -675,7 +708,7 @@ async fn wait_snapshot(session: &Session, stop: &mut crate::signals::Receiver) -
     let wait = async {
         loop {
             match select2(session.snapshotted(), stop.recv()).await {
-                Either::Left(ok) => return ok,
+                Either::Left(done) => return done,
                 Either::Right(sig) => {
                     say!("gondolin serve: signal {sig}: waiting for the snapshot to be answered");
                 }
@@ -683,12 +716,12 @@ async fn wait_snapshot(session: &Session, stop: &mut crate::signals::Receiver) -
         }
     };
     match tokio::time::timeout(SNAPSHOT_TIMEOUT, wait).await {
-        Ok(true) => {
+        Ok(Ok(())) => {
             say!("gondolin serve: the session was snapshotted");
             0
         }
-        Ok(false) => {
-            say!("gondolin serve: the snapshot failed");
+        Ok(Err(e)) => {
+            say!("gondolin serve: the snapshot failed: {e}");
             1
         }
         Err(_) => {
@@ -703,7 +736,7 @@ async fn wait_snapshot(session: &Session, stop: &mut crate::signals::Receiver) -
 /// private command line (absolute paths, no session environment); `false`
 /// when the sync failed or timed out.
 async fn sync_guest(session: &Session) -> bool {
-    let run = session.vm.run(&["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"]);
+    let run = session.vm.run(&crate::vm::GUEST_SYNC);
     match tokio::time::timeout(std::time::Duration::from_millis(STOP_SYNC_TIMEOUT_MS), run).await {
         Ok(Ok(r)) if r.exit_code == 0 => true,
         Ok(Ok(r)) => {
@@ -992,6 +1025,13 @@ mod tests {
         assert!(err(r#"{ "tmpfs": { "/a b": {} } }"#).contains("cannot pass"));
         assert!(err(r#"{ "tmpfs": { "/proc": {} } }"#).contains("reserved"));
         assert!(err(r#"{ "tmpfs": { "/tmp": { "size": -1 } } }"#).contains("positive"));
+        assert!(err(r#"{ "tmpfs": { "/tmp": { "size": 1.5 } } }"#).contains("positive"));
+        // whole numbers written as floats are whole (as JavaScript reads them)
+        assert_eq!(
+            append(r#"{ "tmpfs": { "/tmp": { "size": 1024.0 }, "/b": { "size": 1e3 } } }"#)
+                .as_deref(),
+            Some("gondolin.tmpfs=/b:size=1000,/tmp:size=1024")
+        );
         assert!(err(r#"{ "tmpfs": { "/tmp": { "size": "12x" } } }"#).contains("k/m/g"));
         assert!(err(r#"{ "tmpfs": { "/tmp": { "mode": "999" } } }"#).contains("octal"));
     }

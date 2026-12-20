@@ -87,21 +87,39 @@ async fn socket_alive(path: &str) -> bool {
     )
 }
 
-/// Registers a live session (`registerSession`).
-pub fn register(id: &str, label: Option<String>) -> Result<SessionInfo, String> {
+/// The metadata of a session of this process, not yet published.
+pub fn session_info(id: &str, label: Option<String>) -> SessionInfo {
     let dir = ensure_dir();
-    let info = SessionInfo {
+    SessionInfo {
         id: id.into(),
         pid: std::process::id() as i64,
         socket_path: dir.join(format!("{id}.sock")).display().to_string(),
         created_at: crate::checkpoint::iso_now(),
         label,
         features: SESSION_FEATURES.iter().map(|f| f.to_string()).collect(),
-    };
+    }
+}
+
+/// Publishes a session's metadata atomically (a temporary file renamed
+/// into place): a concurrent `gc` never reads half of it. Its socket must
+/// listen already.
+pub fn publish(info: &SessionInfo) -> Result<(), String> {
+    let dir = ensure_dir();
     let mut json = gondolin_wire::json::to_string_pretty(&info.to_value());
     json.push('\n');
-    std::fs::write(dir.join(format!("{id}.json")), json)
-        .map_err(|e| format!("cannot register session: {e}"))?;
+    let tmp = dir.join(format!(".{}.json.tmp-{}", info.id, std::process::id()));
+    let res = std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(format!("{}.json", info.id))));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map_err(|e| format!("cannot register session: {e}"))
+}
+
+/// Registers a live session (`registerSession`).
+pub fn register(id: &str, label: Option<String>) -> Result<SessionInfo, String> {
+    let info = session_info(id, label);
+    publish(&info)?;
     Ok(info)
 }
 
@@ -146,32 +164,59 @@ pub async fn list() -> Vec<SessionEntry> {
 /// Removes stale sessions and orphan sockets (`gcSessions`).
 pub async fn gc() -> usize {
     let dir = ensure_dir();
-    let mut stale: HashSet<String> = HashSet::new();
-    let mut known: HashSet<String> = HashSet::new();
-    for (stem, info) in read_infos() {
-        let Some(info) = info else {
-            stale.insert(stem);
-            continue;
-        };
-        known.insert(info.id.clone());
-        if !pid_alive(info.pid) || !socket_alive(&info.socket_path).await {
-            stale.insert(info.id);
-        }
-    }
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(id) = name.strip_suffix(".sock")
-                && !known.contains(id)
+    // one listing for the metadata and the sockets
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    let mut removed = 0;
+    for name in &names {
+        if let Some(stem) = name.strip_suffix(".json") {
+            if is_stale_entry(&dir, stem).await && is_stale_entry(&dir, stem).await {
+                unregister(stem);
+                removed += 1;
+            }
+        } else if let Some(id) = name.strip_suffix(".sock")
+            && !names.contains(&format!("{id}.json"))
+        {
+            // a socket without metadata: a session still publishing it
+            // listens already; only a dead socket goes
+            let sock = dir.join(name);
+            if !socket_alive(&sock.display().to_string()).await
+                && !dir.join(format!("{id}.json")).exists()
             {
-                stale.insert(id.to_string());
+                let _ = std::fs::remove_file(&sock);
+                removed += 1;
             }
         }
     }
-    for id in &stale {
-        unregister(id);
+    removed
+}
+
+/// How long a session's metadata may look stale while it is being set up
+/// (an owner older than this version writes it before its socket listens)
+const REGISTRY_GRACE: Duration = Duration::from_secs(10);
+
+/// Whether the metadata `<stem>.json` names a session that is gone (its
+/// owner died, or its socket does not answer), read again for each call:
+/// `gc` asks twice before removing anything, so an entry replaced or
+/// published meanwhile stays.
+async fn is_stale_entry(dir: &Path, stem: &str) -> bool {
+    let path = dir.join(format!("{stem}.json"));
+    let young = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < REGISTRY_GRACE));
+    let info = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| gondolin_wire::json::parse(&s).ok())
+        .and_then(|v| SessionInfo::from_value(&v).ok())
+        .filter(|i| !i.id.is_empty() && !i.socket_path.is_empty());
+    match info {
+        // gone meanwhile (removed by its owner): nothing to remove
+        None if !path.exists() => false,
+        None => !young,
+        Some(info) if !pid_alive(info.pid) => true,
+        Some(info) => !young && !socket_alive(&info.socket_path).await,
     }
-    stale.len()
 }
 
 /// Finds a session by id or unique prefix (`findSession`).
@@ -285,8 +330,21 @@ pub fn parse_output_frame(f: &[u8]) -> Option<(u32, bool, &[u8])> {
 /// Handles a `snapshot` IPC request: returns `(path, name)`; the session is
 /// stopped afterwards by the owner.
 pub type SnapshotFn = Arc<
-    dyn Fn(String) -> futures_lite::BoxedFuture<Result<(String, String), String>> + Send + Sync,
+    dyn Fn(String) -> futures_lite::BoxedFuture<Result<(String, String), SnapshotError>>
+        + Send
+        + Sync,
 >;
+
+/// A snapshot request that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotError {
+    pub message: String,
+    /// where the VM's own disk was left (`recovery_path` in the answer)
+    pub recovery_path: Option<String>,
+    /// it was admitted (else refused, another snapshot of the session
+    /// runs: its answer must not end the wait for that one)
+    pub admitted: bool,
+}
 
 /// Shared id allocation of IPC clients.
 struct Ids {
@@ -325,10 +383,10 @@ pub struct IpcContext {
     /// allocates daemon client ids
     pub next_client: Arc<dyn Fn() -> u32 + Send + Sync>,
     pub snapshot: Option<SnapshotFn>,
-    /// notified after a snapshot request was answered (or its client was
-    /// gone): `true` for a written snapshot (the session stopped), `false`
-    /// for a failed one
-    pub snapshot_done: mpsc::UnboundedSender<bool>,
+    /// notified after an admitted snapshot request was answered (or its
+    /// client was gone): `Ok` for a written snapshot (the session stopped),
+    /// the error of a failed one
+    pub snapshot_done: mpsc::UnboundedSender<Result<(), String>>,
     /// the session's stdin chunk limit in `bytes` (`max_stdin_bytes`):
     /// larger client messages are split
     pub max_stdin_bytes: usize,
@@ -392,27 +450,29 @@ type IdMap = (HashMap<u32, u32>, HashMap<u32, u32>);
 async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mutex<Ids>>) {
     let (mut rd, wr) = stream.into_split();
     // all writes go through one task (ordering)
-    // the third field: a snapshot answer (whether the snapshot was written)
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>, Option<bool>)>();
+    // the third field: the answer to an admitted snapshot request (how it
+    // went)
+    type Outgoing = (u8, Vec<u8>, Option<Result<(), String>>);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let snapshot_done = ctx.snapshot_done.clone();
     let writer = tokio::spawn(async move {
         let mut wr = wr;
         while let Some((kind, payload, snapshot)) = out_rx.recv().await {
             if write_server_frame(&mut wr, kind, &payload).await.is_err() {
-                if let Some(ok) = snapshot {
-                    let _ = snapshot_done.send(ok);
+                if let Some(done) = snapshot {
+                    let _ = snapshot_done.send(done);
                 }
                 // answers still queued are reported, not lost
                 while let Some((_, _, snapshot)) = out_rx.recv().await {
-                    if let Some(ok) = snapshot {
-                        let _ = snapshot_done.send(ok);
+                    if let Some(done) = snapshot {
+                        let _ = snapshot_done.send(done);
                     }
                 }
                 break;
             }
-            if let Some(ok) = snapshot {
+            if let Some(done) = snapshot {
                 let _ = wr.flush().await;
-                let _ = snapshot_done.send(ok);
+                let _ = snapshot_done.send(done);
             }
         }
     });
@@ -689,15 +749,21 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             let _ = out.send((
                                 0,
                                 gondolin_wire::json::to_string(&v).into_bytes(),
-                                Some(true),
+                                Some(Ok(())),
                             ));
                         }
                         Err(e) => {
-                            let v = request_error("snapshot_failed", &e, ext, true);
+                            let mut v = request_error("snapshot_failed", &e.message, ext, true);
+                            // the only copy of the VM's own disk: say where,
+                            // not only in prose
+                            if let Some(path) = &e.recovery_path {
+                                v.insert("recovery_path", path.as_str());
+                            }
+                            let done = e.admitted.then(|| Err(e.message.clone()));
                             let _ = out.send((
                                 0,
                                 gondolin_wire::json::to_string(&v).into_bytes(),
-                                Some(false),
+                                done,
                             ));
                         }
                     }

@@ -468,10 +468,10 @@ impl Vm {
 
     /// Writes a disk checkpoint to `path` and stops the VM
     /// (`checkpointInternal`). Returns `(path, name)`.
-    pub async fn checkpoint(&self, path: &str) -> Result<(String, String), String> {
+    pub async fn checkpoint(&self, path: &str) -> Result<(String, String), CheckpointError> {
         let target = std::path::PathBuf::from(path);
         if !target.is_absolute() {
-            return Err(format!("checkpointPath must be an absolute path (got: {path})"));
+            return Err(format!("checkpointPath must be an absolute path (got: {path})").into());
         }
         let disk = self.prepared.root_disk.clone().ok_or("vm has no root disk")?;
         let krun = self.prepared.configure["vm"]["vmm"].as_str() == Some("krun");
@@ -483,7 +483,8 @@ impl Vm {
             return Err(format!(
                 "cannot checkpoint: root disk must be qcow2 (got {})",
                 disk.format
-            ));
+            )
+            .into());
         }
         let build_id = self.prepared.image.build_id.clone().ok_or(
             "cannot checkpoint: guest assets are missing manifest buildId (rebuild guest assets with a newer gondolin build)",
@@ -493,11 +494,7 @@ impl Vm {
         // anything was stopped or moved; a VM that already stopped has
         // nothing to flush
         if self.engine.state().borrow().exit.is_none() {
-            let sync = tokio::time::timeout(
-                Duration::from_secs(10),
-                self.run(&["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"]),
-            )
-            .await;
+            let sync = tokio::time::timeout(Duration::from_secs(10), self.run(&GUEST_SYNC)).await;
             let failure = match sync {
                 Ok(Ok(r)) if r.exit_code == 0 => None,
                 Ok(Ok(r)) => Some(format!(
@@ -509,7 +506,9 @@ impl Vm {
                 Err(_) => Some("timed out".into()),
             };
             if let Some(failure) = failure {
-                return Err(format!("cannot checkpoint: the guest's sync failed ({failure})"));
+                return Err(
+                    format!("cannot checkpoint: the guest's sync failed ({failure})").into()
+                );
             }
         }
         // the session stops the VM, collapses a resumed checkpoint's chain
@@ -518,7 +517,11 @@ impl Vm {
         // checkpoint this session was resumed from)
         let file_name =
             target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let partial = target.with_file_name(format!(".{file_name}.partial-{}", std::process::id()));
+        // a name of this attempt's own: a failed export leaves the disk here,
+        // and a later attempt must never replace it
+        let unique = &crate::util::uuid_v4()[..8];
+        let partial =
+            target.with_file_name(format!(".{file_name}.partial-{}-{unique}", std::process::id()));
         let exported = self
             .engine
             .request_value(
@@ -533,18 +536,21 @@ impl Vm {
         if let Err(err) = &exported
             && self.engine.state().borrow().exit.is_none()
         {
-            return Err(err.clone());
+            return Err(err.clone().into());
         }
         self.engine.shutdown().await;
         // the controller's own disk is moved, not copied, into the export: a
         // failed or interrupted export may leave its only copy at `partial`
         let own_disk = disk.mode.is_none();
-        let keep_or_remove = |err: String| -> String {
+        let keep_or_remove = |err: String| -> CheckpointError {
             if own_disk && partial.exists() {
-                format!("{err} (the root disk was left at {})", partial.display())
+                CheckpointError {
+                    message: format!("{err} (the root disk was left at {})", partial.display()),
+                    recovery_path: Some(partial.display().to_string()),
+                }
             } else {
                 let _ = std::fs::remove_file(&partial);
-                err
+                err.into()
             }
         };
         if let Err(err) = exported {
@@ -585,6 +591,36 @@ impl Vm {
         Ok((target.display().to_string(), name))
     }
 }
+
+/// A checkpoint that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointError {
+    pub message: String,
+    /// where the VM's own disk was left (an export moves it, and failed
+    /// after that)
+    pub recovery_path: Option<String>,
+}
+
+impl From<String> for CheckpointError {
+    fn from(message: String) -> Self {
+        CheckpointError { message, recovery_path: None }
+    }
+}
+
+impl From<&str> for CheckpointError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// The guest's flush before a checkpoint or a stop: a fixed `PATH` (not the
+/// session's), every filesystem, then the root's with `-f` where `sync`
+/// knows it
+pub const GUEST_SYNC: [&str; 3] = [
+    "/bin/sh",
+    "-c",
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin; sync && { sync -f / 2>/dev/null || sync; }",
+];
 
 /// `mergeEnvInputs`: later entries override earlier keys, order of first use.
 pub fn merge_env(base: &[String], extra: &[String]) -> Vec<String> {

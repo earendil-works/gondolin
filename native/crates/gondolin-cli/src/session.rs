@@ -16,7 +16,7 @@ pub struct Session {
     /// the session IPC socket (absent when the session is not attachable)
     pub socket_path: Option<String>,
     ipc: Option<IpcServer>,
-    snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>,
+    snapshot_done: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<(), String>>>,
     /// a snapshot request is being served (the VM stops underneath the
     /// command); cleared when it fails
     snapshotting: Arc<std::sync::atomic::AtomicBool>,
@@ -28,13 +28,9 @@ impl Session {
         let vm = Vm::start(prepared).await?;
         let id = crate::util::uuid_v4();
         registry::gc().await;
-        let info = match registry::register(&id, Some(label)) {
-            Ok(info) => info,
-            Err(e) => {
-                vm.close().await;
-                return Err(e);
-            }
-        };
+        // published once its socket listens (a concurrent gc takes a
+        // session with metadata and no listening socket for a dead one)
+        let info = registry::session_info(&id, Some(label));
         let (done_tx, snapshot_done) = mpsc::unbounded_channel();
         let snapshotting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let snapshot: registry::SnapshotFn = {
@@ -43,13 +39,24 @@ impl Session {
             Arc::new(move |path: String| {
                 let vm = vm.clone();
                 let snapshotting = snapshotting.clone();
-                snapshotting.store(true, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async move {
-                    let res = vm.checkpoint(&path).await;
-                    if res.is_err() {
-                        snapshotting.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // one at a time: a second request is refused without
+                    // touching the first (its flag, its answer)
+                    if snapshotting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(registry::SnapshotError {
+                            message: "a checkpoint of this vm is already in progress".into(),
+                            recovery_path: None,
+                            admitted: false,
+                        });
                     }
-                    res
+                    vm.checkpoint(&path).await.map_err(|e| {
+                        snapshotting.store(false, std::sync::atomic::Ordering::SeqCst);
+                        registry::SnapshotError {
+                            message: e.message,
+                            recovery_path: e.recovery_path,
+                            admitted: true,
+                        }
+                    })
                 })
             })
         };
@@ -73,7 +80,15 @@ impl Session {
         // like the Node CLI, a session without IPC still runs (it just
         // cannot be attached to)
         let ipc = match ipc {
-            Ok(ipc) => Some(ipc),
+            Ok(ipc) => {
+                if let Err(e) = registry::publish(&info) {
+                    ipc.close();
+                    registry::unregister(&id);
+                    vm.close().await;
+                    return Err(e);
+                }
+                Some(ipc)
+            }
             Err(e) => {
                 say!("warning: session {id} is not attachable: {e}");
                 registry::unregister(&id);
@@ -90,11 +105,11 @@ impl Session {
         })
     }
 
-    /// Resolves once a snapshot request was answered: `true` when it was
-    /// written (it stopped this session), `false` when it failed.
-    pub async fn snapshotted(&self) -> bool {
+    /// Resolves once an admitted snapshot request was answered: `Ok` when
+    /// it was written (it stopped this session), its error when it failed.
+    pub async fn snapshotted(&self) -> Result<(), String> {
         match self.snapshot_done.lock().await.recv().await {
-            Some(ok) => ok,
+            Some(done) => done,
             None => std::future::pending().await,
         }
     }
@@ -110,13 +125,13 @@ impl Session {
             match select2(main.as_mut(), select2(termination.as_mut(), self.snapshotted())).await {
                 Either::Left(code) => break code,
                 Either::Right(Either::Left(code)) => return Some(code),
-                Either::Right(Either::Right(true)) => return None,
-                Either::Right(Either::Right(false)) => continue,
+                Either::Right(Either::Right(Ok(()))) => return None,
+                Either::Right(Either::Right(Err(_))) => continue,
             }
         };
         if self.is_snapshotting() {
             let wait = async {
-                while !self.snapshotted().await {
+                while self.snapshotted().await.is_err() {
                     if !self.is_snapshotting() {
                         return false;
                     }
