@@ -314,24 +314,19 @@ test("journaled root: a clean disk boots read-only as a read-only device", {
   }
 });
 
-test("journaled root (qemu): an image whose initramfs does not know ro gets no read-only view", {
-  timeout,
-}, async (t) => {
-  const skip = await skipReason("qemu");
-  if (skip) return t.skip(skip);
-  const assets = await ensureGuestAssets();
-  const disk = await freshDisk(t);
-  // used once: the journal needs replaying
-  let vm = await VM.create({ sandbox: sandbox("qemu", disk) });
-  await sh(vm, "echo used > /used && sync");
-  await vm.close();
-  // the same kernel and initramfs, but a manifest without "root-ro" (an
-  // image built before read-only views)
+/**
+ * The image's kernel and initramfs beside a complete manifest (naming the
+ * initramfs, with its checksum) without "root-ro": an image built before
+ * read-only views
+ */
+function oldImage(
+  t: { after: (fn: () => void) => void },
+  assets: { kernelPath: string; initrdPath: string; rootfsPath: string },
+) {
   const old = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-old-image-"));
   t.after(() => fs.rmSync(old, { recursive: true, force: true }));
   fs.copyFileSync(assets.kernelPath, path.join(old, "vmlinuz-virt"));
   fs.copyFileSync(assets.initrdPath, path.join(old, "initramfs.cpio.lz4"));
-  // complete, naming the initramfs with its checksum, but no root-ro
   fs.writeFileSync(
     path.join(old, "manifest.json"),
     JSON.stringify({
@@ -350,15 +345,45 @@ test("journaled root (qemu): an image whose initramfs does not know ro gets no r
       },
     }),
   );
+  return {
+    kernelPath: path.join(old, "vmlinuz-virt"),
+    initrdPath: path.join(old, "initramfs.cpio.lz4"),
+    rootfsPath: assets.rootfsPath,
+  };
+}
+
+function compress(disk: string, name: string, extra: string[] = []) {
+  const out = path.join(path.dirname(disk), name);
+  execFileSync("qemu-img", [
+    "convert",
+    "-f",
+    "raw",
+    "-O",
+    "qcow2",
+    "-c",
+    ...extra,
+    disk,
+    out,
+  ]);
+  return out;
+}
+
+test("journaled root (qemu): an image whose initramfs does not know ro gets no read-only view", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  const assets = await ensureGuestAssets();
+  const disk = await freshDisk(t);
+  // used once: the journal needs replaying
+  let vm = await VM.create({ sandbox: sandbox("qemu", disk) });
+  await sh(vm, "echo used > /used && sync");
+  await vm.close();
   vm = await VM.create({
     startTimeoutMs: 15000,
     sandbox: {
       ...sandbox("qemu", disk, true),
-      imagePath: {
-        kernelPath: path.join(old, "vmlinuz-virt"),
-        initrdPath: path.join(old, "initramfs.cpio.lz4"),
-        rootfsPath: assets.rootfsPath,
-      },
+      imagePath: oldImage(t, assets),
     },
   });
   try {
@@ -518,7 +543,7 @@ for (const backend of backends) {
     }
   });
 
-  test(`journaled root (${backend}): a disk the host cannot read the superblock of boots read-only as a view`, {
+  test(`journaled root (${backend}): a used compressed disk, or one the host cannot read, boots read-only as a view`, {
     timeout,
   }, async (t) => {
     const skip = await skipReason(backend);
@@ -529,36 +554,70 @@ for (const backend of backends) {
       return t.skip("qemu-img unavailable");
     }
     const disk = await usedDisk(t, backend);
-    // compressed clusters: the VMM reads them, gondolind's check cannot
-    const compressed = path.join(path.dirname(disk), "compressed.qcow2");
-    execFileSync("qemu-img", [
-      "convert",
-      "-f",
-      "raw",
-      "-O",
-      "qcow2",
-      "-c",
-      disk,
-      compressed,
-    ]);
-    const vm = await VM.create({
-      startTimeoutMs: 30000,
-      sandbox: {
-        ...sandbox(backend, compressed, true),
-        rootDiskFormat: "qcow2",
-      },
-    });
-    try {
-      const out = await sh(
-        vm,
-        "cat /used; touch /x 2>/dev/null && echo writable || echo read-only",
-      );
-      assert.equal(out.trim(), "used\nread-only");
-    } finally {
-      await vm.close();
+    // zlib clusters are read on the host (a replay is needed: a view); zstd
+    // ones are not (not known to be clean: a view; libkrun cannot read them)
+    const disks = [compress(disk, "compressed.qcow2")];
+    if (backend === "qemu") {
+      try {
+        disks.push(
+          compress(disk, "zstd.qcow2", ["-o", "compression_type=zstd"]),
+        );
+      } catch {
+        // qemu-img without zstd
+      }
+    }
+    for (const compressed of disks) {
+      const vm = await VM.create({
+        startTimeoutMs: 30000,
+        sandbox: {
+          ...sandbox(backend, compressed, true),
+          rootDiskFormat: "qcow2",
+        },
+      });
+      try {
+        const out = await sh(
+          vm,
+          "cat /used; touch /x 2>/dev/null && echo writable || echo read-only",
+        );
+        assert.equal(out.trim(), "used\nread-only", compressed);
+      } finally {
+        await vm.close();
+      }
     }
   });
 }
+
+test("journaled root (qemu): a used compressed disk is refused at once with an image that cannot take a view", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  try {
+    execFileSync("qemu-img", ["--version"], { stdio: "ignore" });
+  } catch {
+    return t.skip("qemu-img unavailable");
+  }
+  const assets = await ensureGuestAssets();
+  const disk = await usedDisk(t, "qemu");
+  const vm = await VM.create({
+    startTimeoutMs: 60000,
+    sandbox: {
+      ...sandbox("qemu", compress(disk, "dirty.qcow2"), true),
+      rootDiskFormat: "qcow2",
+      imagePath: oldImage(t, assets),
+    },
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      vm.exec("true").result,
+      /needs its journal replayed.*e2fsck/s,
+    );
+    assert.ok(Date.now() - started < 20000, "not a start timeout");
+  } finally {
+    await vm.close().catch(() => {});
+  }
+});
 
 test("journaled root (qemu): a clean compressed disk boots read-only with an image that cannot take a view", {
   timeout,
@@ -572,37 +631,13 @@ test("journaled root (qemu): a clean compressed disk boots read-only with an ima
   }
   const assets = await ensureGuestAssets();
   const disk = await freshDisk(t);
-  const compressed = path.join(path.dirname(disk), "clean.qcow2");
-  execFileSync("qemu-img", [
-    "convert",
-    "-f",
-    "raw",
-    "-O",
-    "qcow2",
-    "-c",
-    disk,
-    compressed,
-  ]);
-  // the image's kernel and initramfs with a manifest without root-ro (an
-  // image built before read-only views)
-  const old = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-old-image-"));
-  t.after(() => fs.rmSync(old, { recursive: true, force: true }));
-  fs.copyFileSync(assets.kernelPath, path.join(old, "vmlinuz-virt"));
-  fs.copyFileSync(assets.initrdPath, path.join(old, "initramfs.cpio.lz4"));
-  fs.writeFileSync(
-    path.join(old, "manifest.json"),
-    JSON.stringify({ features: ["vsock"] }),
-  );
+  const compressed = compress(disk, "clean.qcow2");
   const vm = await VM.create({
     startTimeoutMs: 30000,
     sandbox: {
       ...sandbox("qemu", compressed, true),
       rootDiskFormat: "qcow2",
-      imagePath: {
-        kernelPath: path.join(old, "vmlinuz-virt"),
-        initrdPath: path.join(old, "initramfs.cpio.lz4"),
-        rootfsPath: assets.rootfsPath,
-      },
+      imagePath: oldImage(t, assets),
     },
   });
   try {
