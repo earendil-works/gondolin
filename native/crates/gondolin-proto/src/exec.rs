@@ -10,7 +10,7 @@
 //! | dir | type | payload |
 //! |---|---|---|
 //! | c→d | `client_open` | [`ClientRef`] |
-//! | c→d | `client_close` | [`ClientRef`]: drops the client and hangs its running execs up (stdin end, SIGHUP to the process group, SIGKILL after 1.5 s; sandboxd `exec_hangup` keeps them until their group is empty) |
+//! | c→d | `client_close` | [`ClientRef`]: drops the client and hangs its running execs up (stdin end, SIGHUP to the process group, SIGKILL after 1.5 s; sandboxd `exec_hangup` keeps them until their group is empty or the SIGKILL) |
 //! | c→d | `boot` | [`Boot`]: boot (or reboot with a changed configuration) the VM |
 //! | c→d | `exec` | [`Exec`] |
 //! | c→d | `stdin` | [`Stdin`] |
@@ -167,7 +167,7 @@ gondolin_wire::wire_struct! {
         pub code: String,
         pub message: String,
         /// the error ends exec `id` (its `exec` was refused, or it failed);
-        /// `false`: a refused control message, the exec runs on
+        /// `false`: a refused control message or `duplicate_id`, the exec runs on
         pub terminal: bool as "final" = Default::default(),
     }
 }

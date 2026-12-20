@@ -705,7 +705,7 @@ fn refused_control_messages_are_not_final() {
     announce(&mut h, &["exec_signal", "exec_hangup"]);
     h.open(1);
     h.exec(1, 1, vec![("stdin", Value::Bool(false))]);
-    h.exec(1, 1, vec![]); // duplicate: refused, final
+    h.exec(1, 1, vec![]); // duplicate: refused, not final (1 still runs)
     h.msg(
         "pty_resize",
         0,
@@ -722,12 +722,145 @@ fn refused_control_messages_are_not_final() {
     assert_eq!(
         finals,
         vec![
-            ("duplicate_id".to_string(), true),
+            ("duplicate_id".to_string(), false),
             ("invalid_request".to_string(), false),
             ("stdin_disabled".to_string(), false)
         ]
     );
     assert!(h.s.x.inflight.contains_key(&1));
+    // a valid id without a command: that request is refused, final
+    h.exec(1, 2, vec![("cmd", text(""))]);
+    let frames = h.controller_frames();
+    let e = frames.iter().find(|f| f.t == "client_error").map(|f| Fields::of(&f.p)).unwrap();
+    assert_eq!((e.int("id"), e.bool("final")), (Some(2), Some(true)));
+}
+
+/// Guests without `exec_hangup` keep reading a killed command's pipes, so
+/// after the SIGKILL its output keeps earning credit for a bounded tail,
+/// granted at once (the budget may be used up, or the window tiny), until
+/// it ends. With `exec_hangup` sandboxd closes the pipes: no more credit.
+#[test]
+fn killed_commands_drain_a_tail_on_guests_without_exec_hangup() {
+    let mut h = Harness::new(Limits::default());
+    announce(&mut h, &["exec_signal"]);
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(false))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    h.guest_frames();
+    let output = |h: &mut Harness, n: usize| {
+        h.guest(
+            "exec_output",
+            11,
+            map(vec![("stream", text("stdout")), ("data", Value::Bytes(vec![b'x'; n]))]),
+        );
+        h.guest_frames()
+    };
+    // the budget runs out before the SIGKILL: no more credit
+    let mut granted = 2 * MB;
+    while !output(&mut h, MB as usize).is_empty() {
+        granted += MB;
+    }
+    assert_eq!(granted, 16 * MB, "the budget, the first grants included");
+    // the SIGKILL brings a fresh grant and a tail
+    let token = h.s.x.orphans.get(&11).unwrap().token;
+    h.s.orphan_kill(11, token);
+    h.s.after_event();
+    let mut frames = frame_summary(&h.guest_frames());
+    frames.sort();
+    assert_eq!(frames, vec!["signal 11 9".to_string(), format!("window 11 {MB} {MB}")]);
+    let mut tail = 2 * MB;
+    while !output(&mut h, MB as usize).is_empty() {
+        tail += MB;
+    }
+    assert_eq!(tail, 16 * MB, "a bounded tail");
+    // a tiny last frame still earns its credit while the tail lasts
+    h.guest("exec_response", 11, map(vec![("exit_code", int(137)), ("signal", int(9))]));
+    assert!(h.s.x.orphans.is_empty());
+}
+
+/// Signals that wait (for the guest's features, or for room on the guest
+/// channel) keep their order: a SIGKILL followed by a SIGCONT is not
+/// replaced by the SIGCONT.
+#[test]
+fn waiting_signals_keep_their_order() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.exec(1, 12, vec![]);
+    h.guest_frames();
+    signal(&mut h, 1, 12, 9);
+    signal(&mut h, 1, 12, 18);
+    assert!(h.guest_frames().is_empty());
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["signal 12 9", "signal 12 18"]);
+}
+
+/// The SIGKILL of a hung-up command never goes out before its
+/// `exec_hangup` (without it sandboxd would not close the pipes at the
+/// SIGKILL): with the hang-up stuck behind a full guest channel, a grace
+/// timer that fires once there is room again still sends the hang-up first.
+#[test]
+fn a_sigkill_never_overtakes_its_hang_up() {
+    let mut h = Harness::new(Limits::default());
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(false))]);
+    h.guest_frames();
+    h.jam();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    assert!(h.guest_frames().is_empty());
+    // room again, but the retry has not run yet when the grace runs out
+    let token = h.s.x.orphans.get(&11).unwrap().token;
+    h.s.orphan_kill(11, token);
+    let early = frame_summary(&h.guest_frames());
+    assert!(early.iter().all(|f| !f.starts_with("signal")), "{early:?}");
+    h.s.handle_event(crate::session::Event::GuestWritable);
+    h.s.after_event();
+    let frames: Vec<String> = early.into_iter().chain(frame_summary(&h.guest_frames())).collect();
+    let hangup = frames.iter().position(|f| f == "exec_hangup 11").expect("hang-up sent");
+    let kill = frames.iter().position(|f| f == "signal 11 9").expect("SIGKILL sent");
+    assert!(hangup < kill, "{frames:?}");
+}
+
+/// A guest that runs but never announces its features does not hold
+/// hang-ups and signals forever: past the deadline it counts as one
+/// without any.
+#[test]
+fn a_guest_that_never_announces_its_features_is_not_waited_for_forever() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    h.guest_frames();
+    h.s.vm.state = Some(gondolin_proto::session::State::Running);
+    let generation = h.s.vm.generation;
+    h.s.features_deadline(generation + 1); // a stale timer
+    assert!(!h.s.guest_features_known);
+    h.s.features_deadline(generation);
+    h.s.after_event();
+    assert!(h.s.guest_features_known);
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["eof 11 true"]);
+    let logs: Vec<String> = h
+        .controller_frames()
+        .iter()
+        .filter(|f| f.t == "log")
+        .map(|f| Fields::of(&f.p).text("message").unwrap_or("").to_string())
+        .collect();
+    assert!(logs.iter().any(|m| m.contains("has not announced its features")), "{logs:?}");
+}
+
+/// A pty exec dropped before it started leaves no trace (its id may come
+/// back for a command without a pty).
+#[test]
+fn queued_pty_execs_leave_nothing_behind() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.s.f.active = Some(100);
+    h.exec(1, 2, vec![("pty", Value::Bool(true))]);
+    assert!(h.s.x.pty_execs.contains(&2));
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    assert!(!h.s.x.pty_execs.contains(&2));
 }
 
 #[test]

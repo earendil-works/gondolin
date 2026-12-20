@@ -76,6 +76,8 @@ const FEATURES: &[&str] = &[
     // krun VMs without a network device never get libkrun's TSI (runners
     // without `no-tsi` are refused)
     "krun.no_tsi",
+    // `client_error` says whether it ends its exec (`final`)
+    "exec.final_errors",
 ];
 
 /// Usage for unknown arguments (without arguments the daemon speaks the

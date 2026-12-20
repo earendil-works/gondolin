@@ -79,6 +79,9 @@ pub enum Event {
     NetdevFailed { generation: u64, error: String },
 }
 
+/// Time a running guest gets to announce its features (`vfs_ready`)
+const FEATURES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Timers, tagged so stale ones can be ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timer {
@@ -92,6 +95,8 @@ pub enum Timer {
     GuestDeadline(u64),
     /// a hung-up exec's grace ran out: (exec id, orphan token)
     OrphanKill(u32, u64),
+    /// the guest of this VMM generation should have announced its features
+    FeaturesDeadline(u64),
 }
 
 /// Events of the control channel (sandboxd).
@@ -522,6 +527,7 @@ impl Session {
                 Timer::TimeSync(id) => self.time_sync_timeout(id),
                 Timer::GuestDeadline(generation) => self.guest_deadline(generation),
                 Timer::OrphanKill(id, token) => self.orphan_kill(id, token),
+                Timer::FeaturesDeadline(generation) => self.features_deadline(generation),
             },
             Event::Qmp(done) => self.qmp_done(done),
             Event::Activity { source, active } => self.external_activity(source, active),
@@ -1255,7 +1261,10 @@ impl Session {
                 self.guest_features_known = false;
                 self.status = State::Starting;
             }
-            State::Running => self.status = State::Running,
+            State::Running => {
+                self.status = State::Running;
+                self.schedule_features_deadline();
+            }
         }
         self.broadcast_status();
         if self.status == State::Running {
@@ -1666,6 +1675,44 @@ impl Session {
 
     /// The guest of `generation` never sent a control message: stop the VM
     /// and say why (no automatic restart, it would not get further).
+    /// Bounds the wait for the guest's features (`vfs_ready`/`vfs_error`):
+    /// hang-ups and signals wait for them, and a guest that never sends
+    /// either must not hold them forever.
+    fn schedule_features_deadline(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let events = self.events.clone();
+        let generation = self.vm.generation;
+        runtime.spawn(async move {
+            tokio::time::sleep(FEATURES_DEADLINE).await;
+            let _ = events.send(Event::Timer(Timer::FeaturesDeadline(generation)));
+        });
+    }
+
+    /// The guest of `generation` runs but never announced its features: it
+    /// counts as one without any (hang-ups end stdin only, waiting signals
+    /// are dropped), with a warning.
+    pub(crate) fn features_deadline(&mut self, generation: u64) {
+        if generation != self.vm.generation
+            || self.guest_features_known
+            || self.vm_state() != State::Running
+        {
+            return;
+        }
+        let message = format!(
+            "the guest has not announced its features {} s after it started (no vfs_ready or vfs_error): commands whose client goes away only get their stdin closed, and waiting signals are dropped",
+            FEATURES_DEADLINE.as_secs()
+        );
+        gondolin_log::warn!("{message}");
+        self.ctl.send(
+            gondolin_proto::session::LOG,
+            0,
+            &gondolin_proto::session::Log { component: "exec".into(), message },
+        );
+        self.guest_features.clear();
+        self.guest_features_known = true;
+        self.guest_features_announced();
+    }
+
     fn guest_deadline(&mut self, generation: u64) {
         if generation != self.vm.generation || self.vm.guest_seen {
             return;
