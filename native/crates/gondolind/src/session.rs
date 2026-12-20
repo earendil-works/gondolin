@@ -268,6 +268,9 @@ pub struct Session {
     vfs_ready: bool,
     /// optional protocol features sandboxd announced (`vfs_ready`/`vfs_error`)
     pub(crate) guest_features: Vec<String>,
+    /// the guest of this boot announced its features (`vfs_ready` or
+    /// `vfs_error`); before that a missing feature means "not yet known"
+    pub(crate) guest_features_known: bool,
 
     pub(crate) x: ExecState,
     pub(crate) f: FileState,
@@ -336,6 +339,7 @@ impl Session {
             status: State::Stopped,
             vfs_ready: false,
             guest_features: Vec::new(),
+            guest_features_known: false,
             x: ExecState::default(),
             f: FileState::default(),
             vm: VmState::default(),
@@ -440,6 +444,26 @@ impl Session {
     }
 
     /// `sendError(client, { id?, code, message })`.
+    /// An error that ends exec `id` (`final`): the client may release it.
+    pub(crate) fn client_exec_error(
+        &self,
+        client: px::ClientId,
+        id: u32,
+        code: &str,
+        message: &str,
+    ) {
+        self.send_client(
+            px::CLIENT_ERROR,
+            &px::ClientError {
+                client,
+                id: Some(id),
+                code: code.into(),
+                message: message.into(),
+                terminal: true,
+            },
+        );
+    }
+
     pub(crate) fn client_error(
         &self,
         client: px::ClientId,
@@ -449,7 +473,13 @@ impl Session {
     ) {
         self.send_client(
             px::CLIENT_ERROR,
-            &px::ClientError { client, id, code: code.into(), message: message.into() },
+            &px::ClientError {
+                client,
+                id,
+                code: code.into(),
+                message: message.into(),
+                terminal: false,
+            },
         );
     }
 
@@ -1222,6 +1252,7 @@ impl Session {
                 self.log_tail.clear();
                 self.vfs_ready = false;
                 self.guest_features.clear();
+                self.guest_features_known = false;
                 self.status = State::Starting;
             }
             State::Running => self.status = State::Running,
@@ -1289,10 +1320,14 @@ impl Session {
             "error" => self.guest_error(id, &p),
             "vfs_ready" => {
                 self.guest_features = features_of(&p);
+                self.guest_features_known = true;
+                self.guest_features_announced();
                 self.handle_vfs_ready();
             }
             "vfs_error" => {
                 self.guest_features = features_of(&p);
+                self.guest_features_known = true;
+                self.guest_features_announced();
                 let message = p.text("message").unwrap_or("").to_string();
                 self.handle_vfs_error(&message);
             }
@@ -1826,7 +1861,7 @@ impl Session {
     pub(crate) fn fail_inflight(&mut self, code: &str, message: &str) {
         let inflight: Vec<_> = self.x.inflight.iter().map(|(id, c)| (*id, *c)).collect();
         for (id, client) in inflight {
-            self.client_error(client, Some(id), code, message);
+            self.client_exec_error(client, id, code, message);
         }
         self.x.clear_all();
         self.fail_file_operations(code, message);

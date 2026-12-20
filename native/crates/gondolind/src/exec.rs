@@ -47,6 +47,33 @@ pub(crate) struct PendingOutput {
     data: Vec<u8>,
 }
 
+/// A started exec whose client went away.
+#[derive(Debug, Default)]
+pub(crate) struct Orphan {
+    /// token of its kill timer (an id can be reused by a later orphan)
+    pub token: u64,
+    /// output credit handed back so far, in `bytes`
+    pub drained: u64,
+    /// SIGKILL sent (no more credit: nothing should write any more)
+    pub killed: bool,
+    /// the hang-up was sent (or decided: it waits for the guest's features)
+    pub hung_up: bool,
+    pub stdin: bool,
+}
+
+/// What the guest can do with a hung-up exec (its announced features).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HangupSupport {
+    /// not announced yet (the guest of this boot has not spoken)
+    Unknown,
+    /// `exec_hangup`: sandboxd hangs up and keeps the exec until its group is empty
+    Hangup,
+    /// `exec_signal` only: stdin end and SIGHUP from here
+    Signal,
+    /// neither: only the stdin end
+    None,
+}
+
 /// Exec bookkeeping (field names follow `SandboxServer`).
 #[derive(Debug, Default)]
 pub(crate) struct ExecState {
@@ -70,12 +97,15 @@ pub(crate) struct ExecState {
     pub queued_pty_resize: OrderedMap<u32, (u32, u32)>,
     /// signals not yet sent because the guest channel was full
     pub queued_signals: OrderedMap<u32, u32>,
-    /// started execs whose client went away (being hung up), with the token
-    /// of their kill timer
-    pub orphans: OrderedMap<u32, u64>,
+    /// started execs whose client went away (being hung up)
+    pub orphans: OrderedMap<u32, Orphan>,
     pub next_orphan_token: u64,
     /// hung-up execs whose stdin end is not sent yet
     pub orphan_eofs: OrderedSet<u32>,
+    /// hung-up execs whose `exec_hangup` is not sent yet
+    pub orphan_hangups: OrderedSet<u32>,
+    /// execs with a pty (a hang-up sends them no end of input)
+    pub pty_execs: HashSet<u32>,
     /// output credit not yet forwarded (stdout, stderr) in `bytes`
     pub pending_windows: OrderedMap<u32, (u64, u64)>,
     pub window_flush_scheduled: bool,
@@ -109,12 +139,16 @@ impl ExecState {
         self.started_execs.shift_remove(&id);
         self.orphans.shift_remove(&id);
         self.orphan_eofs.shift_remove(&id);
+        self.orphan_hangups.shift_remove(&id);
+        self.pty_execs.remove(&id);
     }
 
     /// `failInflight` part: forget everything.
     pub(crate) fn clear_all(&mut self) {
         self.orphans.clear();
         self.orphan_eofs.clear();
+        self.orphan_hangups.clear();
+        self.pty_execs.clear();
         self.inflight.clear();
         self.pending_admissions.clear();
         self.started_execs.clear();
@@ -146,6 +180,10 @@ pub(crate) const ORPHAN_KILL_GRACE: std::time::Duration = std::time::Duration::f
 /// Output credit a hung-up command gets per stream at once, in `bytes`
 /// (more as its output is dropped)
 const ORPHAN_DRAIN_BYTES: u64 = 1024 * 1024;
+/// Most output credit handed back to a hung-up command, in `bytes`: a
+/// writer that does not end (it escaped the process group, or the guest
+/// cannot signal) blocks again instead of streaming forever
+const ORPHAN_DRAIN_BUDGET: u64 = 16 * 1024 * 1024;
 
 fn clamp_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
@@ -165,17 +203,20 @@ impl Session {
     /// it is hung up like a command whose terminal went away: its stdin is
     /// closed and its process group gets SIGHUP at once (a shell or a server
     /// like pi-env ends what it started), then SIGKILL after
-    /// [`ORPHAN_KILL_GRACE`] if the guest has not reported its end. Its output
-    /// is drained (credit granted) so it can finish, and its id stays
-    /// reserved until the guest reports its end.
+    /// [`ORPHAN_KILL_GRACE`] if the guest has not reported its end. With the
+    /// guest feature `exec_hangup` sandboxd also keeps the exec until its
+    /// process group is empty, so a member that ignores SIGHUP ends at the
+    /// SIGKILL. Before the guest of this boot announced its features the
+    /// hang-up waits for them. Its output is drained (credit handed back, up
+    /// to [`ORPHAN_DRAIN_BUDGET`] and not after the SIGKILL) so it can finish,
+    /// and its id stays reserved until the guest reports its end.
     pub(crate) fn disconnect_client(&mut self, client: ClientId) {
         self.clients.shift_remove(&client);
         let owned: Vec<u32> =
             self.x.inflight.iter().filter(|(_, c)| **c == client).map(|(id, _)| *id).collect();
-        let can_signal = self.guest_features.iter().any(|f| f == "exec_signal");
         for id in owned {
             let started = self.x.started_execs.contains(&id);
-            let stdin = self.x.stdin_allowed.contains(&id);
+            let stdin = self.x.stdin_allowed.contains(&id) && !self.x.pty_execs.contains(&id);
             self.x.forget(id);
             if !started {
                 continue;
@@ -185,14 +226,14 @@ impl Session {
             }
             self.x.next_orphan_token += 1;
             let token = self.x.next_orphan_token;
-            self.x.orphans.insert(id, token);
-            if stdin {
-                self.x.orphan_eofs.insert(id);
-            }
+            self.x.orphans.insert(
+                id,
+                Orphan { token, drained: ORPHAN_DRAIN_BYTES, stdin, ..Orphan::default() },
+            );
             // nobody reads its output any more: let it drain
             self.x.pending_windows.insert(id, (ORPHAN_DRAIN_BYTES, ORPHAN_DRAIN_BYTES));
-            if can_signal {
-                self.x.queued_signals.insert(id, HANGUP_SIGNAL);
+            self.hang_up_orphan(id);
+            if self.hangup_support() != HangupSupport::None {
                 self.schedule_orphan_kill(id, token);
             }
             self.x.io_flush_scheduled = true;
@@ -201,7 +242,71 @@ impl Session {
         self.x.exec_queue.retain(|e| e.client != client);
     }
 
-    /// Fires [`Self::orphan_kill`] for `id` after [`ORPHAN_KILL_GRACE`].
+    /// What the guest of this boot can do with a hung-up exec.
+    pub(crate) fn hangup_support(&self) -> HangupSupport {
+        if !self.guest_features_known {
+            HangupSupport::Unknown
+        } else if self.guest_features.iter().any(|f| f == "exec_hangup") {
+            HangupSupport::Hangup
+        } else if self.guest_features.iter().any(|f| f == "exec_signal") {
+            HangupSupport::Signal
+        } else {
+            HangupSupport::None
+        }
+    }
+
+    /// Queues the hang-up of orphan `id` the way the guest supports (nothing
+    /// yet while its features are unknown).
+    fn hang_up_orphan(&mut self, id: u32) {
+        let support = self.hangup_support();
+        let Some(orphan) = self.x.orphans.get_mut(&id) else { return };
+        if orphan.hung_up || support == HangupSupport::Unknown {
+            return;
+        }
+        orphan.hung_up = true;
+        let stdin = orphan.stdin;
+        match support {
+            HangupSupport::Hangup => {
+                self.x.orphan_hangups.insert(id);
+            }
+            HangupSupport::Signal => {
+                if stdin {
+                    self.x.orphan_eofs.insert(id);
+                }
+                if !self.x.queued_signals.contains_key(&id) {
+                    self.x.queued_signals.insert(id, HANGUP_SIGNAL);
+                }
+            }
+            HangupSupport::None => {
+                if stdin {
+                    self.x.orphan_eofs.insert(id);
+                }
+            }
+            HangupSupport::Unknown => {}
+        }
+        self.x.io_flush_scheduled = true;
+    }
+
+    /// The guest of this boot announced its features: hang up the orphans
+    /// that waited for them, and send (or, on a guest that cannot signal,
+    /// drop) the signals queued meanwhile.
+    pub(crate) fn guest_features_announced(&mut self) {
+        let waiting: Vec<u32> =
+            self.x.orphans.iter().filter(|(_, o)| !o.hung_up).map(|(id, _)| *id).collect();
+        for id in waiting {
+            self.hang_up_orphan(id);
+        }
+        if self.hangup_support() == HangupSupport::None && !self.x.queued_signals.is_empty() {
+            self.x.queued_signals.clear();
+            let message = "the guest image cannot signal commands (its sandboxd predates exec_signal; rebuild the image); signals sent before it started were dropped".to_string();
+            gondolin_log::warn!("{message}");
+        }
+        self.x.io_flush_scheduled = true;
+    }
+
+    /// Fires [`Self::orphan_kill`] for `id` after [`ORPHAN_KILL_GRACE`]. Only
+    /// inside a tokio runtime (unit tests without one call `orphan_kill`
+    /// themselves).
     fn schedule_orphan_kill(&self, id: u32, token: u64) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let events = self.events.clone();
@@ -213,17 +318,40 @@ impl Session {
     }
 
     /// The grace of a hung-up command ran out: SIGKILL to its process group
-    /// unless it ended (or its id now belongs to another orphan).
+    /// unless it ended (or its id now belongs to another orphan). Before the
+    /// guest announced its features the SIGKILL waits for them.
     pub(crate) fn orphan_kill(&mut self, id: u32, token: u64) {
-        if self.x.orphans.get(&id) != Some(&token) || !self.x.started_execs.contains(&id) {
+        if self.x.orphans.get(&id).map(|o| o.token) != Some(token)
+            || !self.x.started_execs.contains(&id)
+        {
+            return;
+        }
+        if self.hangup_support() == HangupSupport::None {
             return;
         }
         if self.debug_enabled("exec") {
             self.emit_debug("exec", format!("exec id={id} ignored its hang-up: killing it"));
         }
+        if let Some(orphan) = self.x.orphans.get_mut(&id) {
+            orphan.killed = true;
+        }
         self.x.queued_signals.insert(id, KILL_SIGNAL);
         if !self.flush_signal_for(id) {
             self.x.io_flush_scheduled = true;
+        }
+    }
+
+    fn flush_orphan_hangups(&mut self) {
+        let ids: Vec<u32> = self.x.orphan_hangups.iter().copied().collect();
+        for id in ids {
+            if !self.x.started_execs.contains(&id) {
+                self.x.orphan_hangups.shift_remove(&id);
+                continue;
+            }
+            if !self.guest_send("exec_hangup", id, crate::guestmsg::ExecHangup {}) {
+                return;
+            }
+            self.x.orphan_hangups.shift_remove(&id);
         }
     }
 
@@ -255,15 +383,15 @@ impl Session {
             crate::panics::test_panic(crate::panics::TestPanic::Session);
         }
         if self.x.inflight.contains_key(&id) || self.x.started_execs.contains(&id) {
-            self.client_error(client, Some(id), "duplicate_id", "request id already in use");
+            self.client_exec_error(client, id, "duplicate_id", "request id already in use");
             return;
         }
         let (Ok(stdout_window), Ok(stderr_window)) =
             (optional_window(f, "stdout_window"), optional_window(f, "stderr_window"))
         else {
-            self.client_error(
+            self.client_exec_error(
                 client,
-                Some(id),
+                id,
                 "invalid_request",
                 "stdout_window/stderr_window must be uint32 byte counts (0 = default)",
             );
@@ -278,9 +406,9 @@ impl Session {
             Some(v) => v.as_text().map(|s| Some(s.to_string())),
         };
         let (Some(argv), Some(env), Some(cwd)) = (list("argv"), list("env"), cwd) else {
-            self.client_error(
+            self.client_exec_error(
                 client,
-                Some(id),
+                id,
                 "invalid_request",
                 "exec argv/env must be string arrays and cwd a string",
             );
@@ -288,9 +416,9 @@ impl Session {
         };
         let max = self.limits.max_queued_execs as usize;
         if self.x.pressure() >= max {
-            self.client_error(
+            self.client_exec_error(
                 client,
-                Some(id),
+                id,
                 "queue_full",
                 &format!("too many concurrent exec requests (limit {max})"),
             );
@@ -305,6 +433,9 @@ impl Session {
         if stdin {
             self.x.stdin_allowed.insert(id);
             self.x.stdin_credits.insert(id, 0);
+        }
+        if f.truthy("pty") {
+            self.x.pty_execs.insert(id);
         }
         let request = ExecRequest {
             cmd: cmd.to_string(),
@@ -358,7 +489,7 @@ impl Session {
             let owner = self.x.inflight.get(&id).copied();
             self.x.forget(id);
             if owner == Some(client) {
-                self.client_error(client, Some(id), "sandbox_resume_failed", error);
+                self.client_exec_error(client, id, "sandbox_resume_failed", error);
             }
         }
         self.schedule_idle_pause();
@@ -369,7 +500,7 @@ impl Session {
         if !self.guest_send("exec_request", id, &entry.request) {
             self.x.forget(id);
             self.x.started_execs.shift_remove(&id);
-            self.client_error(entry.client, Some(id), "queue_full", "virtio bridge queue exceeded");
+            self.client_exec_error(entry.client, id, "queue_full", "virtio bridge queue exceeded");
             self.schedule_idle_pause();
             return;
         }
@@ -480,8 +611,14 @@ impl Session {
             None
         };
         if let Some(message) = overflow {
-            self.client_error(client, Some(id), "payload_too_large", &message);
-            if cancel && !self.x.started_execs.contains(&id) {
+            let cancelled = cancel && !self.x.started_execs.contains(&id);
+            if cancelled {
+                self.client_exec_error(client, id, "payload_too_large", &message);
+            } else {
+                // a started exec keeps running: the client keeps it
+                self.client_error(client, Some(id), "payload_too_large", &message);
+            }
+            if cancelled {
                 // cancel queued execs on stdin overflow to avoid running with partial stdin
                 self.x.forget(id);
                 self.x.started_execs.shift_remove(&id);
@@ -590,6 +727,12 @@ impl Session {
             self.schedule_idle_pause();
             return;
         }
+        if self.hangup_support() == HangupSupport::Unknown {
+            // the guest of this boot has not announced its features: send it
+            // once it has (or drop it if it cannot signal)
+            self.x.queued_signals.insert(id, signal);
+            return;
+        }
         if !self.guest_features.iter().any(|f| f == "exec_signal") {
             let message = "the guest image cannot signal commands (its sandboxd predates exec_signal; rebuild the image); the command keeps running".to_string();
             gondolin_log::warn!("{message}");
@@ -610,6 +753,10 @@ impl Session {
         let Some(&signal) = self.x.queued_signals.get(&id) else {
             return true;
         };
+        if !self.guest_features_known {
+            // kept until the guest announced its features
+            return true;
+        }
         if !self.x.started_execs.contains(&id) {
             self.x.queued_signals.shift_remove(&id);
             return true;
@@ -678,6 +825,7 @@ impl Session {
         if std::mem::take(&mut self.x.io_flush_scheduled) {
             // a hung-up command's stdin ends before its SIGHUP
             self.flush_orphan_eofs();
+            self.flush_orphan_hangups();
             self.flush_signals();
             self.flush_pty_resizes();
             self.flush_stdin();
@@ -835,10 +983,14 @@ impl Session {
         let stream =
             if p.text("stream") == Some("stdout") { Stream::Stdout } else { Stream::Stderr };
         let Some(&client) = self.x.inflight.get(&id) else {
-            if self.x.orphans.contains_key(&id) {
+            if let Some(orphan) = self.x.orphans.get_mut(&id)
+                && !orphan.killed
+                && orphan.drained < ORPHAN_DRAIN_BUDGET
+            {
                 // dropped: hand the credit back so a hung-up command can
-                // drain its pipes and end
+                // drain its pipes and end (bounded: see ORPHAN_DRAIN_BUDGET)
                 let n = data.len() as u64;
+                orphan.drained += n;
                 let entry = self.x.pending_windows.entry_or_insert_with(id, || (0, 0));
                 match stream {
                     Stream::Stdout => entry.0 = (entry.0 + n).min(u64::from(u32::MAX)),
@@ -927,7 +1079,7 @@ impl Session {
             return;
         }
         if let Some(client) = client {
-            self.client_error(client, Some(id), code, message);
+            self.client_exec_error(client, id, code, message);
             self.x.forget(id);
             self.x.ended(id);
         } else if self.f.ops.contains_key(&id) {

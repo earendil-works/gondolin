@@ -125,3 +125,11 @@ mod tests {
         assert!(!bytes.windows(3).any(|w| w == b"eof"));
     }
 }
+
+gondolin_wire::wire_struct! {
+    /// `exec_hangup`: the exec's client went away (guest feature
+    /// `exec_hangup`): stdin closed, SIGHUP to its process group, the exec
+    /// ending only once the group is empty
+    #[derive(Debug, Clone, Default)]
+    pub struct ExecHangup {}
+}

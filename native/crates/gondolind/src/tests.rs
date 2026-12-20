@@ -467,13 +467,24 @@ fn frame_summary(frames: &[(String, u32, Value)]) -> Vec<String> {
         .collect()
 }
 
-/// A disconnect hangs the client's started commands up: stdin end, SIGHUP,
-/// output credit to drain; SIGKILL once the grace runs out unless the
-/// command ended. Other clients' commands are left alone.
+fn announce(h: &mut Harness, features: &[&str]) {
+    h.guest(
+        "vfs_ready",
+        0,
+        map(vec![("features", Value::Array(features.iter().map(|f| text(f)).collect()))]),
+    );
+}
+
+const MB: u64 = 1024 * 1024;
+
+/// A disconnect on a guest with `exec_hangup` sends it per started command
+/// (sandboxd closes stdin, sends SIGHUP and keeps the exec until its group
+/// is empty), drains its output, and SIGKILLs it once the grace runs out
+/// unless it ended. Other clients' commands are left alone.
 #[test]
 fn disconnect_hangs_up_the_clients_started_commands() {
     let mut h = Harness::new(Limits::default());
-    h.guest("vfs_ready", 0, map(vec![("features", Value::Array(vec![text("exec_signal")]))]));
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
     h.open(1);
     h.open(2);
     h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
@@ -486,15 +497,13 @@ fn disconnect_hangs_up_the_clients_started_commands() {
     assert!(h.guest_frames().is_empty());
     h.s.handle_event(crate::session::Event::GuestWritable);
     h.s.after_event();
-    let mb = 1024 * 1024;
     assert_eq!(
         frame_summary(&h.guest_frames()),
         vec![
-            format!("window 11 {mb} {mb}"),
-            format!("window 13 {mb} {mb}"),
-            "eof 11 true".to_string(),
-            "signal 11 1".to_string(),
-            "signal 13 1".to_string(),
+            format!("window 11 {MB} {MB}"),
+            format!("window 13 {MB} {MB}"),
+            "exec_hangup 11".to_string(),
+            "exec_hangup 13".to_string(),
         ]
     );
     // the other client's command is left alone
@@ -510,21 +519,47 @@ fn disconnect_hangs_up_the_clients_started_commands() {
     // 11 ends within the grace, 13 does not
     h.guest("exec_response", 11, map(vec![("exit_code", int(129)), ("signal", int(1))]));
     assert!(!h.s.x.started_execs.contains(&11));
-    let token = |h: &Harness, id: u32| *h.s.x.orphans.get(&id).unwrap();
-    let t13 = token(&h, 13);
+    let t13 = h.s.x.orphans.get(&13).unwrap().token;
     h.s.orphan_kill(11, t13);
     h.s.orphan_kill(13, t13 + 1); // a stale timer
     assert!(h.guest_frames().is_empty());
     h.s.orphan_kill(13, t13);
     h.s.after_event();
     assert_eq!(frame_summary(&h.guest_frames()), vec!["signal 13 9"]);
+    // after the SIGKILL its output gets no more credit
+    h.guest(
+        "exec_output",
+        13,
+        map(vec![("stream", text("stdout")), ("data", Value::Bytes(vec![b'x'; 300]))]),
+    );
+    assert!(h.guest_frames().is_empty());
     h.guest("exec_response", 13, map(vec![("exit_code", int(137)), ("signal", int(9))]));
     assert!(h.s.x.orphans.is_empty() && !h.s.x.started_execs.contains(&13));
+}
+
+/// Guests with `exec_signal` but not `exec_hangup`: the daemon closes stdin
+/// (not for a pty) and sends SIGHUP itself.
+#[test]
+fn disconnect_signals_on_guests_without_exec_hangup() {
+    let mut h = Harness::new(Limits::default());
+    announce(&mut h, &["exec_signal"]);
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(1, 12, vec![("stdin", Value::Bool(true)), ("pty", Value::Bool(true))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    let frames = frame_summary(&h.guest_frames());
+    for want in ["eof 11 true", "signal 11 1", "signal 12 1"] {
+        assert!(frames.contains(&want.to_string()), "{want}: {frames:?}");
+    }
+    // a pty gets the hang-up, not an end of input (^D)
+    assert!(!frames.contains(&"eof 12 true".to_string()), "{frames:?}");
 }
 
 #[test]
 fn disconnect_ends_the_input_of_commands_on_guests_without_exec_signal() {
     let mut h = Harness::new(Limits::default());
+    announce(&mut h, &[]);
     h.open(1);
     h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
     h.exec(1, 12, vec![("stdin", Value::Bool(false))]);
@@ -541,6 +576,60 @@ fn disconnect_ends_the_input_of_commands_on_guests_without_exec_signal() {
         frames.iter().all(|f| !f.starts_with("signal") && !f.starts_with("eof 12")),
         "{frames:?}"
     );
+    // its output is drained only up to the budget
+    let mut granted = 0u64;
+    for _ in 0..40 {
+        h.guest(
+            "exec_output",
+            11,
+            map(vec![("stream", text("stdout")), ("data", Value::Bytes(vec![b'x'; 1 << 20]))]),
+        );
+        granted += h.guest_frames().len() as u64;
+    }
+    assert!((10..40).contains(&granted), "{granted} grants");
+}
+
+/// A disconnect (or a signal) before the guest of this boot announced its
+/// features waits for them instead of being lost: VM.create, start and an
+/// immediate socket exec that is closed at once.
+#[test]
+fn hang_ups_and_signals_before_the_guest_announced_wait_for_it() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.open(2);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(2, 12, vec![]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    signal(&mut h, 2, 12, 9);
+    let frames = frame_summary(&h.guest_frames());
+    assert!(frames.iter().all(|f| f.starts_with("window")), "{frames:?}");
+    // the grace runs out before the announcement: the SIGKILL waits too
+    let t11 = h.s.x.orphans.get(&11).unwrap().token;
+    h.s.orphan_kill(11, t11);
+    h.s.after_event();
+    assert!(h.guest_frames().is_empty());
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
+    let frames = frame_summary(&h.guest_frames());
+    assert_eq!(frames, vec!["exec_hangup 11", "signal 12 9", "signal 11 9"], "{frames:?}");
+}
+
+/// On a guest that turns out not to signal, the waiting signals are
+/// dropped and orphans get their stdin end.
+#[test]
+fn waiting_signals_are_dropped_on_guests_that_cannot_signal() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.open(2);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.exec(2, 12, vec![]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    signal(&mut h, 2, 12, 15);
+    h.guest_frames();
+    announce(&mut h, &[]);
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["eof 11 true"]);
+    assert!(h.s.x.queued_signals.is_empty());
 }
 
 #[test]
@@ -583,12 +672,13 @@ fn exec_signal_is_forwarded_when_the_guest_supports_it() {
     h.guest_frames();
     h.controller_frames();
 
-    // an older guest (no features) is not sent the message
+    // an older guest (announced, no features) is not sent the message
+    announce(&mut h, &[]);
     signal(&mut h, 1, 1, 15);
     assert!(h.guest_frames().is_empty());
     assert!(h.controller_frames().iter().any(|f| f.t == "log"));
 
-    h.guest("vfs_ready", 0, map(vec![("features", Value::Array(vec![text("exec_signal")]))]));
+    announce(&mut h, &["exec_signal"]);
     // other clients and invalid signals are refused
     signal(&mut h, 2, 1, 15);
     assert!(h.guest_frames().is_empty());
@@ -605,6 +695,39 @@ fn exec_signal_is_forwarded_when_the_guest_supports_it() {
     assert_eq!(frames.len(), 1);
     assert_eq!((frames[0].0.as_str(), frames[0].1), ("exec_signal", 1));
     assert_eq!(Fields::of(&frames[0].2).int("signal"), Some(9));
+}
+
+/// Only errors that end an exec are final: a refused control message (here
+/// a bad pty_resize and stdin to a stdin-less exec) leaves it to its client.
+#[test]
+fn refused_control_messages_are_not_final() {
+    let mut h = Harness::new(Limits::default());
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
+    h.open(1);
+    h.exec(1, 1, vec![("stdin", Value::Bool(false))]);
+    h.exec(1, 1, vec![]); // duplicate: refused, final
+    h.msg(
+        "pty_resize",
+        0,
+        map(vec![("client", int(1)), ("id", int(1)), ("rows", int(0)), ("cols", int(80))]),
+    );
+    h.stdin(1, 1, b"x", false);
+    let finals: Vec<(String, bool)> = h
+        .controller_frames()
+        .iter()
+        .filter(|f| f.t == "client_error")
+        .map(|f| Fields::of(&f.p))
+        .map(|f| (f.text("code").unwrap_or("").to_string(), f.bool("final").unwrap_or(false)))
+        .collect();
+    assert_eq!(
+        finals,
+        vec![
+            ("duplicate_id".to_string(), true),
+            ("invalid_request".to_string(), false),
+            ("stdin_disabled".to_string(), false)
+        ]
+    );
+    assert!(h.s.x.inflight.contains_key(&1));
 }
 
 #[test]
