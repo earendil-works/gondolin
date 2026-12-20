@@ -268,7 +268,7 @@ pub struct Session {
     /// the controller's own root disk, locked while this session runs
     pub(crate) disk_lock: Option<crate::rootdisk::DiskLock>,
     /// the root disk is a read-only view below a throwaway layer: the guest
-    /// mounts its root `ro` ([`crate::rootdisk::read_only_view`])
+    /// mounts its root `ro` ([`crate::rootdisk::PreparedDisk::mount_ro`])
     pub(crate) root_mount_ro: bool,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
@@ -817,47 +817,43 @@ impl Session {
         let dir = make_socket_dir().map_err(|e| format!("cannot create socket directory: {e}"))?;
         let mut firecracker = false;
         let mut jailer = None;
-        if let Some(cfg) = self.configured.as_mut() {
-            firecracker = crate::firecracker::is_firecracker(&cfg.vm);
-            if firecracker {
-                jailer = crate::jailer::settings(&cfg.vm)?;
-                self.disk_lock = None;
-                self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
-                // the file the lock is for, not what its name names later
-                if let (Some(lock), Some(disk)) = (&self.disk_lock, cfg.vm.root_disk.as_mut()) {
-                    disk.path = lock.disk().display().to_string();
-                }
-                crate::rootdisk::prepare_raw(&mut cfg.vm, &dir.0)?;
-                self.ckpt.overlay = None;
-                self.ckpt.export_blocker = Some(
-                    "cannot checkpoint: checkpoints are not supported with vmm=firecracker".into(),
-                );
-            } else {
-                let krun = qemu::is_krun(&cfg.vm);
-                // before anything touches the disk (growing it included)
-                self.disk_lock = None;
-                self.disk_lock = crate::rootdisk::lock_own_disk(&cfg.vm)?;
-                // the file the lock is for, not what its name names later
-                if let (Some(lock), Some(disk)) = (&self.disk_lock, cfg.vm.root_disk.as_mut()) {
-                    disk.path = lock.disk().display().to_string();
-                }
-                self.root_mount_ro = crate::rootdisk::read_only_view(&mut cfg.vm, &dir.0, krun)?;
-                self.ckpt.overlay = crate::rootdisk::prepare(
-                    &mut cfg.vm,
-                    &dir.0,
-                    krun,
-                    self.ckpt.imported.as_deref(),
-                )?;
-                self.ckpt.export_blocker =
-                    crate::rootdisk::export_blocker(cfg.vm.root_disk.as_ref());
-                if self.root_mount_ro {
-                    // the throwaway layer below a read-only root is no checkpoint
-                    self.ckpt.overlay = None;
-                    self.ckpt.export_blocker =
-                        Some("cannot checkpoint: root disk is read-only".into());
-                }
+        // staged: a start that fails leaves the configuration as it was (a
+        // retry must prepare the disk again from the original)
+        let mut staged = None;
+        if let Some(cfg) = self.configured.as_ref() {
+            let mut vm = cfg.vm.clone();
+            firecracker = crate::firecracker::is_firecracker(&vm);
+            // before anything touches the disk (growing it included)
+            self.disk_lock = None;
+            self.disk_lock = crate::rootdisk::lock_own_disk(&vm)?;
+            // the file the lock is for, not what its name names later
+            if let (Some(lock), Some(disk)) = (&self.disk_lock, vm.root_disk.as_mut()) {
+                disk.path = lock.disk().display().to_string();
             }
-            check_vmm_binary(&cfg.vm)?;
+            let disk = if firecracker {
+                jailer = crate::jailer::settings(&vm)?;
+                crate::rootdisk::prepare_raw(&mut vm, &dir.0)?;
+                (
+                    crate::rootdisk::PreparedDisk::default(),
+                    Some(
+                        "cannot checkpoint: checkpoints are not supported with vmm=firecracker"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                let krun = qemu::is_krun(&vm);
+                let prepared =
+                    crate::rootdisk::prepare(&mut vm, &dir.0, krun, self.ckpt.imported.as_deref())?;
+                // the throwaway layer below a read-only root is no checkpoint
+                let blocker = if prepared.mount_ro {
+                    Some("cannot checkpoint: root disk is read-only".to_string())
+                } else {
+                    crate::rootdisk::export_blocker(vm.root_disk.as_ref())
+                };
+                (prepared, blocker)
+            };
+            check_vmm_binary(&vm)?;
+            staged = Some((vm, disk));
         }
         crate::timing::mark("root disk ready");
         let path = |name: &str| dir.0.join(name);
@@ -960,6 +956,14 @@ impl Session {
         };
         let qmp_path = self.idle.enabled().then(|| path("qmp.sock"));
         let (virtiofs, krun_caps) = self.setup_virtiofs(&path("virtiofs.sock"))?;
+        if let Some((vm, (prepared, blocker))) = staged {
+            if let Some(cfg) = self.configured.as_mut() {
+                cfg.vm = vm;
+            }
+            self.root_mount_ro = prepared.mount_ro;
+            self.ckpt.overlay = prepared.overlay;
+            self.ckpt.export_blocker = blocker;
+        }
         self.runtime = Some(Runtime {
             chardevs,
             ports,
@@ -1505,14 +1509,18 @@ impl Session {
         }
         // tells the guest's init to mount the virtio-fs tag (older images ignore it)
         let root_ro = self.root_mount_ro;
-        let virtiofs_append = |append: &str| {
+        // the kernel command line the guest gets: the virtio-fs tag for its
+        // init (older images ignore it) and, for a read-only view (the root's
+        // device takes the journal replay), `ro`; checked against the
+        // kernel's limit (a cut line would silently drop arguments)
+        let guest_append = |append: &str| -> Result<String, StartError> {
             let append = match &rt.virtiofs {
                 Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),
                 None => append.to_string(),
             };
-            // a read-only view: the root's device takes the journal replay,
-            // the guest mounts it read-only (the last of `rw`/`ro` wins)
-            if root_ro { format!("{append} ro") } else { append }
+            let append = if root_ro { bootcfg::with_root_ro(&append) } else { append };
+            bootcfg::check_cmdline(&append).map_err(StartError::Fatal)?;
+            Ok(append)
         };
         let mut spawn_extra = crate::vmm::SpawnExtra::default();
         let (qemu_path, args) = if let Some(settings) =
@@ -1553,7 +1561,10 @@ impl Session {
             let config = crate::firecracker::config(
                 &cfg.vm,
                 &crate::firecracker::ConfigArgs {
-                    append: &self.vm.append,
+                    append: {
+                        bootcfg::check_cmdline(&self.vm.append).map_err(StartError::Fatal)?;
+                        &self.vm.append
+                    },
                     vsock_uds: &uds,
                     tap: tap.as_deref(),
                     mac: &mac,
@@ -1579,7 +1590,7 @@ impl Session {
             });
             let runner = crate::krun::runner_config(
                 &cfg.vm,
-                &virtiofs_append(&self.vm.append),
+                &guest_append(&self.vm.append)?,
                 &rt.chardevs,
                 net_socket.as_deref(),
                 virtio_fs,
@@ -1605,7 +1616,7 @@ impl Session {
                 queues: v.queues,
                 memory_backend: v.memory_backend,
             });
-            let append = virtiofs_append(&self.vm.append);
+            let append = guest_append(&self.vm.append)?;
             let args = qemu::build_qemu_args(&QemuArgs {
                 vm: &cfg.vm,
                 append: &append,

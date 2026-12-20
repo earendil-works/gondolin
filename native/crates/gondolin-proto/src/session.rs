@@ -122,7 +122,9 @@ gondolin_wire::wire_struct! {
         pub path: String = Default::default(),
         /// `raw` or `qcow2` (empty: the format of the image's rootfs)
         pub format: String = Default::default(),
-        /// attach read-only
+        /// boot read-only: the disk is never written (one whose journal
+        /// needs replaying becomes a view below a throwaway layer, the guest
+        /// mounting its root `ro`)
         pub read_only: bool = Default::default(),
         /// qemu `snapshot=on` (writes are discarded)
         pub snapshot: bool = Default::default(),

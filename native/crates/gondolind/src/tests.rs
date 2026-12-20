@@ -1438,19 +1438,26 @@ fn signal_overflow_unknown_ids_and_duplicates() {
     assert_eq!((e.text("code"), e.bool("final")), (Some("duplicate_id"), Some(false)));
 }
 
-/// A read-only own root disk boots as a view: `snapshot` over the disk, the
-/// guest told to mount its root `ro`, and no checkpoint of the layer.
+/// A read-only own root disk whose journal needs replaying boots as a view:
+/// `snapshot` over the disk, the guest told to mount its root `ro`, and no
+/// checkpoint of the layer. A start that failed (here: the VMM binary was
+/// missing) leaves the configuration as it was, so a retry makes the view
+/// again.
 #[tokio::test]
 async fn read_only_root_disks_are_views_mounted_ro() {
     let dir = std::env::temp_dir().join(format!("gondolind-roview-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let vmm = dir.join("qemu-system-x86_64");
-    std::fs::copy("/usr/bin/true", &vmm).unwrap();
     let disk = dir.join("box.raw");
-    std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+    let mut data = vec![0u8; 1 << 20];
+    data[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+    data[1024 + 0x60] = 0x4 | 0x2;
+    std::fs::write(&disk, data).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"features":["root-ro"]}"#).unwrap();
     let vm = VmConfig {
         qemu_path: vmm.display().to_string(),
+        kernel_path: dir.join("vmlinuz-virt").display().to_string(),
         root_disk: Some(gondolin_proto::session::RootDisk {
             path: disk.display().to_string(),
             format: "raw".into(),
@@ -1462,12 +1469,17 @@ async fn read_only_root_disks_are_views_mounted_ro() {
         ..test_vm()
     };
     let mut h = Harness::with_vm(Limits::default(), vm);
-    h.msg("start", 1, Value::Map(vec![]));
-    let frames = h.controller_frames();
-    assert!(
-        frames.iter().any(|f| f.t == "start_result" && Fields::of(&f.p).bool("ok") == Some(true)),
-        "{frames:?}"
-    );
+    let started = |h: &mut Harness| {
+        h.msg("start", 1, Value::Map(vec![]));
+        h.controller_frames()
+            .iter()
+            .any(|f| f.t == "start_result" && Fields::of(&f.p).bool("ok") == Some(true))
+    };
+    assert!(!started(&mut h), "started without its VMM binary");
+    let d = h.s.configured.as_ref().unwrap().vm.root_disk.clone().unwrap();
+    assert!(d.read_only && !d.snapshot, "the failed start changed the disk: {d:?}");
+    std::fs::copy("/usr/bin/true", &vmm).unwrap();
+    assert!(started(&mut h));
     assert!(h.s.root_mount_ro);
     let d = h.s.configured.as_ref().unwrap().vm.root_disk.clone().unwrap();
     assert!(d.snapshot && !d.read_only, "{d:?}");

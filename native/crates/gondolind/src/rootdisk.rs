@@ -544,44 +544,94 @@ impl DiskLock {
     }
 }
 
-/// A read-only view of the controller's own disk (`root_disk.read_only`
-/// without a mode): the disk itself is never written, but the guest's
-/// kernel must be able to replay the root filesystem's journal (a disk whose
-/// VM was stopped or killed needs that; skipping the replay shows stale or
-/// inconsistent contents). So the disk is attached below a throwaway
-/// writable layer (krun: a qcow2 overlay in `dir`; QEMU: `snapshot=on`)
-/// and the guest mounts its root read-only (`ro` on the kernel command
-/// line). Returns whether it did; the caller adds `ro` and must not export
-/// the layer as a checkpoint. Block devices stay attached read-only.
-pub fn read_only_view(vm: &mut VmConfig, dir: &Path, krun: bool) -> Result<bool, String> {
-    let Some(disk) = vm.root_disk.as_mut() else { return Ok(false) };
-    if disk.mode.is_some() || !disk.read_only || disk.snapshot || disk.path.is_empty() {
-        return Ok(false);
+/// What [`prepare`] made of the root disk.
+#[derive(Debug, Default, PartialEq)]
+pub struct PreparedDisk {
+    /// the disk a checkpoint export reads, if any
+    pub overlay: Option<Overlay>,
+    /// a read-only view below a throwaway layer ([`read_only_view`]): the
+    /// guest must mount its root `ro`, and the layer is never a checkpoint
+    pub mount_ro: bool,
+}
+
+/// `s_magic` of an ext4 superblock (at offset 0x38 of the superblock, which
+/// starts at `bytes` 1024)
+const EXT4_MAGIC: u16 = 0xef53;
+/// `s_feature_incompat` (offset 0x60 of the superblock)
+const EXT4_SB_INCOMPAT: usize = 0x60;
+/// the filesystem's journal needs replaying
+const EXT4_INCOMPAT_RECOVER: u32 = 0x4;
+
+/// Whether the disk (its guest view, through a qcow2 chain too) holds an
+/// ext4 filesystem whose journal needs replaying (its VM did not unmount
+/// it); `false` for anything else.
+pub fn ext4_needs_recovery(path: &Path, format: Format) -> bool {
+    let mut sb = [0u8; 1024];
+    let Ok(mut layers) = qcow2::open_layers(path, format) else { return false };
+    if qcow2::read_at(&mut layers, 1024, &mut sb).is_err() {
+        return false;
     }
-    if disk.size.is_some() {
-        return Err(
-            "rootfs.size requires a writable root disk (rootfs.mode cannot be readonly)".into()
-        );
-    }
-    let path = std::path::absolute(&disk.path)
-        .map_err(|e| format!("invalid root_disk.path {}: {e}", disk.path))?;
-    if is_block_device(&path) {
-        return Ok(false);
-    }
-    if disk.format.is_empty() {
-        disk.format = infer_format(&disk.path).into();
-    }
+    u16::from_le_bytes([sb[0x38], sb[0x39]]) == EXT4_MAGIC
+        && u32::from_le_bytes(sb[EXT4_SB_INCOMPAT..EXT4_SB_INCOMPAT + 4].try_into().unwrap())
+            & EXT4_INCOMPAT_RECOVER
+            != 0
+}
+
+/// Guest image feature: its initramfs mounts the root read-only when the
+/// kernel command line says `ro` (`manifest.features`)
+pub const IMAGE_FEATURE_ROOT_RO: &str = "root-ro";
+
+/// Whether the image whose kernel is `kernel` lists `feature` in the
+/// `manifest.json` beside it (`false` without one).
+fn image_has_feature(kernel: &str, feature: &str) -> bool {
+    let Some(dir) = Path::new(kernel).parent() else { return false };
+    let Ok(text) = std::fs::read_to_string(dir.join("manifest.json")) else { return false };
+    let Ok(manifest) = gondolin_wire::json::parse(&text) else { return false };
+    matches!(
+        crate::fields::Fields::of(&manifest).get("features"),
+        Some(gondolin_wire::Value::Array(items)) if items.iter().any(|f| f.as_text() == Some(feature))
+    )
+}
+
+/// A read-only boot of `disk` (a validated raw or qcow2 file, attached
+/// read-only) whose journal needs replaying: the disk itself is never
+/// written, but the guest's kernel must replay the journal (skipping it shows
+/// stale or inconsistent contents, and krun's kernel cannot mount it at
+/// all). So it is attached below a throwaway writable layer (krun: a qcow2
+/// overlay `dir/name`; QEMU: `snapshot=on`) and the guest mounts its root
+/// read-only (`ro` on the kernel command line). A clean disk stays a
+/// read-only device, as before. QEMU's initramfs must know `ro` (an older
+/// image would mount the root read-write over the layer): refused unless
+/// the image's manifest says so. Returns whether it made a view.
+fn read_only_view(
+    disk: &mut RootDisk,
+    dir: &Path,
+    name: &str,
+    krun: bool,
+    kernel: &str,
+) -> Result<bool, String> {
+    let path = PathBuf::from(&disk.path);
     let format = Format::parse(&disk.format)?;
-    // the VMM opens it below the layer
-    qcow2::validate_chain(&path, format)?;
+    if !ext4_needs_recovery(&path, format) {
+        return Ok(false);
+    }
     if krun {
-        let overlay = dir.join("rootfs-view.qcow2");
-        qcow2::create_overlay(&overlay, &path.display().to_string(), format, None)?;
+        let overlay = dir.join(name);
+        qcow2::create_overlay(&overlay, &disk.path, format, None)?;
         disk.path = overlay.display().to_string();
         disk.format = "qcow2".into();
         disk.snapshot = false;
     } else {
-        disk.path = path.display().to_string();
+        if !image_has_feature(kernel, IMAGE_FEATURE_ROOT_RO) {
+            return Err(format!(
+                "root disk {} needs its journal replayed (its VM was not shut down cleanly), which a \
+                 read-only boot does below a throwaway layer; this guest image would then mount it \
+                 read-write (its manifest.json lists no \"{IMAGE_FEATURE_ROOT_RO}\" feature): use an \
+                 image built with this version of Gondolin, vmm=krun, or replay the journal offline \
+                 (e2fsck -E journal_only on a raw disk no VM uses)",
+                path.display()
+            ));
+        }
         disk.snapshot = true;
     }
     disk.read_only = false;
@@ -593,15 +643,17 @@ pub fn read_only_view(vm: &mut VmConfig, dir: &Path, krun: bool) -> Result<bool,
 /// snapshot mode, so `memory` becomes an overlay there (like the node
 /// engine). `checkpoint` boots from an imported checkpoint disk
 /// (`imported`), rebased onto the image's rootfs, below a fresh overlay.
-/// Without a mode `path` is used as is and `size` grows it in place.
-/// Returns the disk a checkpoint export reads, if any.
+/// Without a mode `path` is used as is and `size` grows it in place. A
+/// read-only disk (own or `readonly` mode) whose journal needs replaying
+/// becomes a [`read_only_view`].
 pub fn prepare(
     vm: &mut VmConfig,
     dir: &Path,
     krun: bool,
     imported: Option<&Path>,
-) -> Result<Option<Overlay>, String> {
-    let Some(disk) = vm.root_disk.as_mut() else { return Ok(None) };
+) -> Result<PreparedDisk, String> {
+    let kernel = vm.kernel_path.clone();
+    let Some(disk) = vm.root_disk.as_mut() else { return Ok(PreparedDisk::default()) };
     if !disk.path.is_empty() {
         // it may become a backing file name, which is relative to the overlay
         disk.path = std::path::absolute(&disk.path)
@@ -653,15 +705,22 @@ pub fn prepare(
                     ));
                 }
             }
-            return Ok(None);
+            return Ok(PreparedDisk::default());
         }
         // the VMM opens it and its backing chain
         qcow2::validate_chain(path, format)?;
         if let Some(bytes) = size {
             qcow2::ensure_min_size(path, format, bytes)?;
         }
+        if disk.read_only
+            && !disk.snapshot
+            && read_only_view(disk, dir, "rootfs-view.qcow2", krun, &kernel)?
+        {
+            return Ok(PreparedDisk { overlay: None, mount_ro: true });
+        }
         let writable = !disk.read_only && !disk.snapshot && format == Format::Qcow2;
-        return Ok(writable.then(|| Overlay { path: PathBuf::from(&disk.path), base: None }));
+        let overlay = writable.then(|| Overlay { path: PathBuf::from(&disk.path), base: None });
+        return Ok(PreparedDisk { overlay, mount_ro: false });
     };
     if disk.path.is_empty() {
         return Err("root_disk.path is required (or vm.image)".into());
@@ -698,6 +757,10 @@ pub fn prepare(
             }
             disk.read_only = true;
             disk.snapshot = false;
+            // an image's rootfs that a VM once used read-write
+            if read_only_view(disk, dir, "rootfs-view.qcow2", krun, &kernel)? {
+                return Ok(PreparedDisk { overlay: None, mount_ro: true });
+            }
         }
         "memory" if !krun && size.is_none() => {
             disk.read_only = false;
@@ -712,24 +775,7 @@ pub fn prepare(
         }
         qcow2::ensure_min_size(Path::new(&disk.path), Format::parse(&disk.format)?, bytes)?;
     }
-    Ok(created)
-}
-
-/// `s_feature_incompat` of an ext4 superblock (at `bytes` 1024)
-const EXT4_FEATURE_INCOMPAT_OFFSET: u64 = 1024 + 0x60;
-/// the filesystem's journal needs replaying
-const EXT4_INCOMPAT_RECOVER: u32 = 0x4;
-
-/// Whether the raw ext4 disk at `path` has a journal that needs replaying
-/// (its VM did not unmount it). `false` for anything else.
-pub fn ext4_needs_recovery(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut buf = [0u8; 4];
-    let read = std::fs::File::open(path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(EXT4_FEATURE_INCOMPAT_OFFSET))?;
-        f.read_exact(&mut buf)
-    });
-    read.is_ok() && u32::from_le_bytes(buf) & EXT4_INCOMPAT_RECOVER != 0
+    Ok(PreparedDisk { overlay: created, mount_ro: false })
 }
 
 /// [`prepare`] for VMMs that only attach raw disks (Firecracker). The
@@ -794,11 +840,14 @@ pub fn prepare_raw(vm: &mut VmConfig, dir: &Path) -> Result<(), String> {
     match disk.mode.take().as_deref() {
         // the controller's own disk: as is, unless its writes are to be discarded
         None if disk.snapshot => discard_writes(disk)?,
-        None if disk.read_only && !is_block_device(&path) && ext4_needs_recovery(&path) => {
+        None if disk.read_only
+            && !is_block_device(&path)
+            && ext4_needs_recovery(&path, Format::Raw) =>
+        {
             // no layer to replay into here, and skipping the replay shows
             // stale or inconsistent contents
             return Err(format!(
-                "root disk {} needs its journal replayed (its VM was not shut down cleanly) and vmm=firecracker cannot attach it read-only below a throwaway layer: boot it read-write once, or use qemu or krun",
+                "root disk {} needs its journal replayed (its VM was not shut down cleanly) and vmm=firecracker cannot attach it read-only below a throwaway layer: replay the journal offline (e2fsck -E journal_only on the disk while no VM uses it), or use qemu or krun",
                 path.display()
             ));
         }
@@ -991,7 +1040,7 @@ mod tests {
         std::fs::create_dir_all(&session).unwrap();
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk(Some("checkpoint"), &rootfs, "raw"));
-        let overlay = prepare(&mut vm, &session, true, Some(&x)).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &session, true, Some(&x)).unwrap().overlay.unwrap();
         write(&overlay.path, 2, 0x33);
         // X itself is dropped from the chain by the collapse: allowed
         overlay.check_destination(&x, None).unwrap();
@@ -1030,7 +1079,7 @@ mod tests {
         std::fs::create_dir_all(&session).unwrap();
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(RootDisk { read_only: false, ..disk(None, &d, "qcow2") });
-        let overlay = prepare(&mut vm, &session, true, None).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &session, true, None).unwrap().overlay.unwrap();
         let partial = t.0.join(".myroot.raw.partial-1-x");
         // checked before the VM is stopped as well
         let err = overlay.check_destination(&partial, Some(&raw)).unwrap_err();
@@ -1097,7 +1146,7 @@ mod tests {
         std::fs::create_dir_all(&session).unwrap();
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(RootDisk { read_only: false, ..disk(None, &d, "qcow2") });
-        let overlay = prepare(&mut vm, &session, true, None).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &session, true, None).unwrap().overlay.unwrap();
         let newdir = t.0.join("newdir");
         let dest = newdir.join("myroot.raw");
         overlay.check_destination(&dest, None).unwrap();
@@ -1121,7 +1170,7 @@ mod tests {
         append_trailer(&x);
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk(Some("checkpoint"), &rootfs, "raw"));
-        let overlay = prepare(&mut vm, &t.0, true, Some(&x)).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &t.0, true, Some(&x)).unwrap().overlay.unwrap();
         write(&overlay.path, 3, 0x55);
         let y = t.0.join("y.qcow2");
         overlay.export_to(&y, None).unwrap();
@@ -1142,7 +1191,7 @@ mod tests {
         let rel = pathdiff(&rootfs, &cwd);
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk(Some("cow"), Path::new(&rel), "raw"));
-        let overlay = prepare(&mut vm, &t.0, true, None).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &t.0, true, None).unwrap().overlay.unwrap();
         let name = qcow2::info(&overlay.path).unwrap().backing_file.unwrap();
         assert!(Path::new(&name).is_absolute(), "{name}");
         assert!(same_file(Path::new(&name), &rootfs));
@@ -1287,7 +1336,7 @@ mod tests {
         assert_eq!(vm.root_disk.unwrap().path, dev.display().to_string());
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk(None, &dev, "raw"));
-        assert_eq!(prepare(&mut vm, &t.0, true, None).unwrap(), None);
+        assert_eq!(prepare(&mut vm, &t.0, true, None).unwrap().overlay, None);
         // never as qcow2
         let err = prepare_disk(disk(None, &dev, "qcow2"), &t.0, None).unwrap_err();
         assert!(err.contains("block device can only be attached as a raw disk"), "{err}");
@@ -1489,71 +1538,116 @@ mod tests {
         let p = prepare(&mut vm, &t.0, true, None).unwrap();
         let canonical = std::fs::canonicalize(&real).unwrap();
         assert_eq!(vm.root_disk.unwrap().path, canonical.display().to_string());
-        assert_eq!(p.unwrap().path, canonical);
+        assert_eq!(p.overlay.unwrap().path, canonical);
+    }
+
+    /// A raw disk with an ext4 superblock: `recover` sets the journal's
+    /// needs-recovery flag.
+    fn ext4_disk(path: &Path, recover: bool) {
+        let mut data = vec![0u8; 1 << 20];
+        data[1024 + 0x38..1024 + 0x3a].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+        let incompat: u32 = 0x2 | if recover { EXT4_INCOMPAT_RECOVER } else { 0 };
+        data[1024 + 0x60..1024 + 0x64].copy_from_slice(&incompat.to_le_bytes());
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn needs_recovery_reads_ext4_superblocks_through_qcow2() {
+        let t = TempDir::new("sb");
+        let raw = t.0.join("box.raw");
+        std::fs::write(&raw, vec![0u8; 1 << 20]).unwrap();
+        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        // the flag bit without the ext4 magic is not ext4
+        let mut data = vec![0u8; 1 << 20];
+        data[1024 + 0x60] = 0x4;
+        std::fs::write(&raw, &data).unwrap();
+        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        ext4_disk(&raw, false);
+        assert!(!ext4_needs_recovery(&raw, Format::Raw));
+        ext4_disk(&raw, true);
+        assert!(ext4_needs_recovery(&raw, Format::Raw));
+        let top = t.0.join("top.qcow2");
+        qcow2::create_overlay(&top, &raw.display().to_string(), Format::Raw, None).unwrap();
+        assert!(ext4_needs_recovery(&top, Format::Qcow2));
+        assert!(!ext4_needs_recovery(&t.0.join("missing"), Format::Raw));
     }
 
     #[test]
     fn firecracker_refuses_read_only_disks_that_need_recovery() {
         let t = TempDir::new("fcrecover");
         let raw = t.0.join("box.raw");
-        let mut sb = vec![0u8; 1 << 20];
-        std::fs::write(&raw, &sb).unwrap();
-        assert!(!ext4_needs_recovery(&raw));
+        ext4_disk(&raw, false);
         let mut vm = raw_vm(None, &raw);
         vm.root_disk.as_mut().unwrap().read_only = true;
         prepare_raw(&mut vm.clone(), &t.0).unwrap();
-        sb[1024 + 0x60] = 0x4 | 0x2;
-        std::fs::write(&raw, &sb).unwrap();
-        assert!(ext4_needs_recovery(&raw));
+        ext4_disk(&raw, true);
         let err = prepare_raw(&mut vm.clone(), &t.0).unwrap_err();
-        assert!(err.contains("needs its journal replayed"), "{err}");
+        assert!(err.contains("needs its journal replayed") && err.contains("e2fsck"), "{err}");
         // writable: the guest replays it
         let mut rw = raw_vm(None, &raw);
         prepare_raw(&mut rw, &t.0).unwrap();
-        assert!(!ext4_needs_recovery(&t.0.join("missing")));
     }
 
-    /// A read-only own disk is a view: below a throwaway writable layer the
-    /// guest's kernel can replay its journal, the disk itself stays as it is.
+    /// A read-only disk whose journal needs replaying is a view: below a
+    /// throwaway writable layer the guest's kernel replays it, the disk
+    /// itself stays as it is. A clean one stays a read-only device.
     #[test]
-    fn read_only_own_disks_become_views() {
+    fn read_only_disks_that_need_recovery_become_views() {
         let t = TempDir::new("roview");
-        let raw = t.0.join("box.raw");
-        std::fs::write(&raw, vec![5u8; 1 << 20]).unwrap();
+        // an own disk is its real file: compared by its canonical path
+        let raw = std::fs::canonicalize(&t.0).unwrap().join("box.raw");
+        ext4_disk(&raw, true);
         let before = std::fs::read(&raw).unwrap();
         let ro = |d: RootDisk| RootDisk { read_only: true, ..d };
+        let vm_with = |d: RootDisk, kernel: &str| VmConfig {
+            root_disk: Some(d),
+            kernel_path: kernel.into(),
+            ..crate::tests::test_vm()
+        };
 
-        // krun: a qcow2 overlay in the session directory
-        let mut vm = crate::tests::test_vm();
-        vm.root_disk = Some(ro(disk(None, &raw, "raw")));
-        assert!(read_only_view(&mut vm, &t.0, true).unwrap());
+        // krun: a qcow2 overlay in the session directory, never a checkpoint
+        let mut vm = vm_with(ro(disk(None, &raw, "raw")), "/k");
+        let p = prepare(&mut vm, &t.0, true, None).unwrap();
+        assert_eq!(p, PreparedDisk { overlay: None, mount_ro: true });
         let d = vm.root_disk.clone().unwrap();
         assert_eq!(d.path, t.0.join("rootfs-view.qcow2").display().to_string());
         assert_eq!((d.format.as_str(), d.read_only, d.snapshot), ("qcow2", false, false));
         let header = qcow2::read_header(Path::new(&d.path)).unwrap();
         assert_eq!(header.backing_file.as_deref(), Some(raw.display().to_string().as_str()));
-        // the controller's disk as is otherwise: no checkpoint overlay
-        assert!(prepare(&mut vm, &t.0, true, None).unwrap().is_some());
 
-        // QEMU: snapshot=on over the disk itself
-        let mut vm = crate::tests::test_vm();
-        vm.root_disk = Some(ro(disk(None, &raw, "raw")));
-        assert!(read_only_view(&mut vm, &t.0, false).unwrap());
+        // QEMU: snapshot=on, only with an image whose initramfs knows `ro`
+        let mut vm = vm_with(ro(disk(None, &raw, "raw")), "/k");
+        let err = prepare(&mut vm, &t.0, false, None).unwrap_err();
+        assert!(err.contains("root-ro"), "{err}");
+        let image = t.0.join("image");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(image.join("manifest.json"), r#"{"features":["vsock","root-ro"]}"#).unwrap();
+        let kernel = image.join("vmlinuz-virt").display().to_string();
+        let mut vm = vm_with(ro(disk(None, &raw, "raw")), &kernel);
+        let p = prepare(&mut vm, &t.0, false, None).unwrap();
+        assert_eq!(p, PreparedDisk { overlay: None, mount_ro: true });
         let d = vm.root_disk.clone().unwrap();
         assert_eq!(
             (d.path.as_str(), d.read_only, d.snapshot),
             (raw.to_str().unwrap(), false, true)
         );
-        assert_eq!(prepare(&mut vm, &t.0, false, None).unwrap(), None);
 
-        // writable disks, modes and growing are left to `prepare`
-        let mut vm = crate::tests::test_vm();
-        vm.root_disk = Some(disk(None, &raw, "raw"));
-        assert!(!read_only_view(&mut vm, &t.0, true).unwrap());
-        vm.root_disk = Some(ro(disk(Some("readonly"), &raw, "raw")));
-        assert!(!read_only_view(&mut vm, &t.0, true).unwrap());
-        vm.root_disk = Some(RootDisk { size: Some(2 << 20), ..ro(disk(None, &raw, "raw")) });
-        assert!(read_only_view(&mut vm, &t.0, true).unwrap_err().contains("writable"));
+        // rootfs.mode readonly: an image rootfs a VM once used read-write
+        let mut vm = vm_with(ro(disk(Some("readonly"), &raw, "raw")), &kernel);
+        assert!(prepare(&mut vm, &t.0, true, None).unwrap().mount_ro);
+
+        // a clean disk: attached read-only as before, with any image
+        ext4_disk(&raw, false);
+        for krun in [true, false] {
+            let mut vm = vm_with(ro(disk(None, &raw, "raw")), "/k");
+            assert_eq!(prepare(&mut vm, &t.0, krun, None).unwrap(), PreparedDisk::default());
+            let d = vm.root_disk.clone().unwrap();
+            assert!(d.read_only && !d.snapshot && d.path == raw.display().to_string());
+        }
+        // growing a read-only disk is refused before anything
+        let mut vm = vm_with(RootDisk { size: Some(2 << 20), ..ro(disk(None, &raw, "raw")) }, "/k");
+        assert!(prepare(&mut vm, &t.0, true, None).unwrap_err().contains("writable"));
+        ext4_disk(&raw, true);
         assert_eq!(std::fs::read(&raw).unwrap(), before);
     }
 
@@ -1652,7 +1746,7 @@ mod tests {
         // cow + size: an overlay on the rootfs, grown
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk("cow", &rootfs, Some(64 << 20)));
-        let overlay = prepare(&mut vm, &dir, false, None).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &dir, false, None).unwrap().overlay.unwrap();
         assert_eq!(overlay.base, Some((rootfs.clone(), Format::Raw)));
         let d = vm.root_disk.as_ref().unwrap();
         assert_eq!(
@@ -1677,7 +1771,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk("checkpoint", &rootfs, None));
-        let overlay = prepare(&mut vm, &sub, true, Some(&imported)).unwrap().unwrap();
+        let overlay = prepare(&mut vm, &sub, true, Some(&imported)).unwrap().overlay.unwrap();
         assert_eq!(overlay.base, Some((rootfs.clone(), Format::Raw)));
         assert_eq!(qcow2::backing_path(&imported).unwrap(), Some(rootfs.clone()));
         assert_eq!(qcow2::backing_path(&overlay.path).unwrap(), Some(imported.clone()));
