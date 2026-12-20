@@ -34,12 +34,35 @@ const OLD_IMAGE_HINT =
 type Backend = "qemu" | "krun";
 const backends: Backend[] = ["qemu", "krun"];
 
-async function skipReason(backend: Backend): Promise<string | false> {
+/** Whether the guest image's rootfs has a journal (`has_journal`) */
+async function imageHasJournal(): Promise<boolean> {
+  const fd = fs.openSync((await ensureGuestAssets()).rootfsPath, "r");
+  try {
+    const buf = Buffer.alloc(4);
+    fs.readSync(fd, buf, 0, 4, 1024 + 0x5c);
+    return (buf.readUInt32LE(0) & 0x4) !== 0;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Why a test on `backend` cannot run here; `journal`: it needs a guest image
+ * with a journaled root (built with this version; the published image may
+ * predate it, and then nothing needs replaying)
+ */
+async function skipReason(
+  backend: Backend,
+  journal = true,
+): Promise<string | false> {
   if (shouldSkipVmTests()) return "hardware virtualization unavailable";
   if (backend === "krun") {
     const reason = await getKrunRuntimeSkipReason();
     if (reason && requireKrun) throw new Error(reason);
-    return reason;
+    if (reason) return reason;
+  }
+  if (journal && !(await imageHasJournal())) {
+    return "the guest image has no journaled root (built before this version)";
   }
   return false;
 }
@@ -273,7 +296,7 @@ test("journaled root: a clean disk boots read-only as a read-only device", {
   timeout,
 }, async (t) => {
   for (const backend of backends) {
-    const skip = await skipReason(backend);
+    const skip = await skipReason(backend, false);
     if (skip) continue;
     const disk = await freshDisk(t);
     const vm = await VM.create({ sandbox: sandbox(backend, disk, true) });
@@ -332,7 +355,7 @@ test("journaled root (qemu): an image whose initramfs does not know ro gets no r
 test("journaled root (qemu): a kernel command line that would be cut is refused", {
   timeout,
 }, async (t) => {
-  const skip = await skipReason("qemu");
+  const skip = await skipReason("qemu", false);
   if (skip) return t.skip(skip);
   const disk = await freshDisk(t);
   // long tmpfs paths: the kernel would cut the line, and `ro` with it
@@ -355,3 +378,147 @@ test("journaled root (qemu): a kernel command line that would be cut is refused"
     await vm.close().catch(() => {});
   }
 });
+
+/** A used copy of the image's rootfs: its journal needs replaying */
+async function usedDisk(t: test.TestContext, backend: Backend) {
+  const disk = await freshDisk(t);
+  const vm = await VM.create({ sandbox: sandbox(backend, disk) });
+  await sh(vm, "echo used > /used && sync");
+  await vm.close();
+  assert.equal(needsRecovery(disk), true);
+  return disk;
+}
+
+test("journaled root (qemu): the manifest beside the initramfs decides, not the kernel's", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu");
+  if (skip) return t.skip(skip);
+  const assets = await ensureGuestAssets();
+  const manifest = JSON.parse(
+    fs.readFileSync(
+      path.join(path.dirname(assets.initrdPath), "manifest.json"),
+      "utf8",
+    ),
+  );
+  if (!manifest.features?.includes("root-ro")) {
+    return t.skip("the guest image predates read-only views (no root-ro)");
+  }
+  const disk = await usedDisk(t, "qemu");
+  // a kernel whose directory claims root-ro, an initramfs outside any image
+  const kernelDir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-kernel-"));
+  const initrdDir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-initrd-"));
+  t.after(() => {
+    fs.rmSync(kernelDir, { recursive: true, force: true });
+    fs.rmSync(initrdDir, { recursive: true, force: true });
+  });
+  fs.copyFileSync(assets.kernelPath, path.join(kernelDir, "vmlinuz-virt"));
+  fs.writeFileSync(
+    path.join(kernelDir, "manifest.json"),
+    JSON.stringify(manifest),
+  );
+  fs.copyFileSync(
+    assets.initrdPath,
+    path.join(initrdDir, "initramfs.cpio.lz4"),
+  );
+  const boot = async (initrdPath: string) =>
+    VM.create({
+      startTimeoutMs: 20000,
+      sandbox: {
+        ...sandbox("qemu", disk, true),
+        imagePath: {
+          kernelPath: path.join(kernelDir, "vmlinuz-virt"),
+          initrdPath,
+          rootfsPath: assets.rootfsPath,
+        },
+      },
+    });
+  let vm = await boot(path.join(initrdDir, "initramfs.cpio.lz4"));
+  try {
+    await assert.rejects(
+      vm.exec("true").result,
+      /no manifest\.json beside the initramfs/,
+    );
+  } finally {
+    await vm.close().catch(() => {});
+  }
+  // the image's own initramfs (its manifest beside it): a view
+  vm = await boot(assets.initrdPath);
+  try {
+    const out = await sh(
+      vm,
+      "cat /used; touch /x 2>/dev/null && echo writable || echo read-only",
+    );
+    assert.equal(out.trim(), "used\nread-only");
+  } finally {
+    await vm.close();
+  }
+});
+
+for (const backend of backends) {
+  test(`journaled root (${backend}): a rw the guest would honour after ro is refused`, {
+    timeout,
+  }, async (t) => {
+    const skip = await skipReason(backend);
+    if (skip) return t.skip(skip);
+    const disk = await usedDisk(t, backend);
+    const console =
+      process.arch === "arm64" ? "console=ttyAMA0" : "console=ttyS0";
+    const base =
+      backend === "krun"
+        ? "console=hvc0 root=/dev/vda rootfstype=ext4 rw init=/init"
+        : `${console} initramfs_async=1`;
+    for (const append of [`${base} -- log rw`, `${base} "rw"`]) {
+      const vm = await VM.create({
+        startTimeoutMs: 20000,
+        sandbox: { ...sandbox(backend, disk, true), append },
+      });
+      try {
+        await assert.rejects(vm.exec("true").result, /asks for rw/);
+      } finally {
+        await vm.close().catch(() => {});
+      }
+    }
+  });
+
+  test(`journaled root (${backend}): a disk the host cannot read the superblock of boots read-only as a view`, {
+    timeout,
+  }, async (t) => {
+    const skip = await skipReason(backend);
+    if (skip) return t.skip(skip);
+    try {
+      execFileSync("qemu-img", ["--version"], { stdio: "ignore" });
+    } catch {
+      return t.skip("qemu-img unavailable");
+    }
+    const disk = await usedDisk(t, backend);
+    // compressed clusters: the VMM reads them, gondolind's check cannot
+    const compressed = path.join(path.dirname(disk), "compressed.qcow2");
+    execFileSync("qemu-img", [
+      "convert",
+      "-f",
+      "raw",
+      "-O",
+      "qcow2",
+      "-c",
+      disk,
+      compressed,
+    ]);
+    const vm = await VM.create({
+      startTimeoutMs: 30000,
+      sandbox: {
+        ...sandbox(backend, compressed, true),
+        rootDiskFormat: "qcow2",
+      },
+    });
+    try {
+      const out = await sh(
+        vm,
+        "cat /used; touch /x 2>/dev/null && echo writable || echo read-only",
+      );
+      assert.equal(out.trim(), "used\nread-only");
+    } finally {
+      await vm.close();
+    }
+  });
+}
