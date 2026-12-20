@@ -198,3 +198,66 @@ mod tests {
         assert!(out.contains("/etc/gondolin"));
     }
 }
+
+/// Longest kernel command line the guest kernels take, in `bytes`
+/// (`COMMAND_LINE_SIZE` 2048 on arm64 and x86_64, with its NUL)
+pub const MAX_KERNEL_CMDLINE: usize = 2047;
+
+/// Refuses a kernel command line the guest kernel would cut (it silently
+/// drops what does not fit: mounts, tmpfs paths, `ro`).
+pub fn check_cmdline(append: &str) -> Result<(), String> {
+    if append.len() > MAX_KERNEL_CMDLINE {
+        return Err(format!(
+            "the guest kernel command line is {} bytes, more than the kernel's {MAX_KERNEL_CMDLINE}: \
+             use fewer or shorter tmpfs paths and mounts, or a shorter sandbox.append",
+            append.len()
+        ));
+    }
+    Ok(())
+}
+
+/// `append` with the root mounted read-only: `ro` becomes the first
+/// argument and every `rw` before `--` is dropped, so nothing later (and no
+/// argument after the kernel's `--`, which it passes to init) can undo it.
+pub fn with_root_ro(append: &str) -> String {
+    let mut out = vec!["ro"];
+    let mut after_separator = false;
+    for arg in append.split_whitespace() {
+        if arg == "--" {
+            after_separator = true;
+        }
+        if !after_separator && (arg == "rw" || arg == "ro") {
+            continue;
+        }
+        out.push(arg);
+    }
+    out.join(" ")
+}
+
+#[cfg(test)]
+mod root_ro_tests {
+    use super::*;
+
+    #[test]
+    fn ro_is_first_and_rw_is_gone() {
+        assert_eq!(
+            with_root_ro(
+                "console=hvc0 root=/dev/vda rootfstype=ext4 rw init=/init gondolin.tmpfs=/tmp"
+            ),
+            "ro console=hvc0 root=/dev/vda rootfstype=ext4 init=/init gondolin.tmpfs=/tmp"
+        );
+        // before the separator, so the kernel (and the initramfs) see it
+        assert_eq!(
+            with_root_ro("console=hvc0 rw init=/init -- log rw"),
+            "ro console=hvc0 init=/init -- log rw"
+        );
+        assert_eq!(with_root_ro(""), "ro");
+    }
+
+    #[test]
+    fn long_command_lines_are_refused() {
+        assert!(check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE)).is_ok());
+        let err = check_cmdline(&"x".repeat(MAX_KERNEL_CMDLINE + 1)).unwrap_err();
+        assert!(err.contains("2048 bytes"), "{err}");
+    }
+}
