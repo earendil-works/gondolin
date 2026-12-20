@@ -127,6 +127,9 @@ const CAPABILITIES_MAX_BYTES: usize = 64 * 1024;
 /// process it left may hold the pipe open)
 const CAPABILITIES_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// The usage line runners before `--capabilities` print for it
+const OLD_RUNNER_USAGE: &str = "usage: gondolin-krun-runner --config <path>";
+
 /// A runner's answer to `--capabilities`.
 struct Probed {
     caps: Vec<String>,
@@ -203,9 +206,13 @@ fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Pro
         // SAFETY: signals the probe's own process group
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     };
+    // both streams report their end on one channel (a process the runner
+    // left may hold either)
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let stdout = child.stdout.take().map(|p| collect(p, CAPABILITIES_MAX_BYTES, Some(done_tx)));
-    let stderr = child.stderr.take().map(|p| collect(p, 4096, None));
+    let stdout =
+        child.stdout.take().map(|p| collect(p, CAPABILITIES_MAX_BYTES, Some(done_tx.clone())));
+    let stderr = child.stderr.take().map(|p| collect(p, 4096, Some(done_tx)));
+    let streams = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
     let deadline = std::time::Instant::now() + timeout;
     // waits for the runner's exit without reaping it (`WNOWAIT`)
     let exited = || -> Result<bool, std::io::Error> {
@@ -244,15 +251,20 @@ fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Pro
             }
         }
     }
-    let drain =
-        deadline.saturating_duration_since(std::time::Instant::now()).min(CAPABILITIES_DRAIN);
+    let drain_until = std::time::Instant::now()
+        + deadline.saturating_duration_since(std::time::Instant::now()).min(CAPABILITIES_DRAIN);
     let mut complete = true;
-    if done_rx.recv_timeout(drain).is_err() {
-        // something the runner started still holds its output: what it
-        // printed is in the pipe; its group goes (the runner is a zombie
-        // until reaped below, so the group's number is still ours)
-        kill_group();
-        complete = false;
+    for _ in 0..streams {
+        let left = drain_until.saturating_duration_since(std::time::Instant::now());
+        if done_rx.recv_timeout(left).is_err() {
+            // something the runner started still holds its stdout or
+            // stderr: what it printed is in the pipes; its group goes (the
+            // runner is a zombie until reaped below, so the group's number
+            // is still ours)
+            kill_group();
+            complete = false;
+            break;
+        }
     }
     let status = child.wait().map_err(|e| format!("--capabilities failed: {e}"))?;
     let (out, overflow, failed) = match &stdout {
@@ -263,16 +275,17 @@ fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Pro
         None => (String::new(), false, true),
     };
     complete &= !overflow && !failed;
+    // a runner before `--capabilities` starts its stderr with its own usage
+    // line (Zig's error name may follow)
+    let usage_only = stderr.as_ref().is_some_and(|e| {
+        let e = e.lock().unwrap();
+        !e.failed
+            && String::from_utf8_lossy(&e.bytes).lines().next().map(str::trim_end)
+                == Some(OLD_RUNNER_USAGE)
+    });
     match status.code() {
         Some(0) => Ok(Probed { caps: parse_capabilities(&out), complete }),
-        Some(1)
-            if stderr.as_ref().is_some_and(|e| {
-                String::from_utf8_lossy(&e.lock().unwrap().bytes).contains("usage:")
-            }) =>
-        {
-            // a runner before `--capabilities`
-            Ok(Probed { caps: Vec::new(), complete })
-        }
+        Some(1) if usage_only && complete => Ok(Probed { caps: Vec::new(), complete }),
         Some(code) => Err(format!("--capabilities exited with status {code}")),
         None => {
             use std::os::unix::process::ExitStatusExt;
@@ -466,6 +479,21 @@ pub(crate) mod tests {
             ),
         );
         let temporary = write_script(&dir, "tempfail-runner", "echo no-tsi\nexit 75\n");
+        // status 1 with something else on stderr is no old runner
+        let busy = write_script(
+            &dir,
+            "busy-runner",
+            "echo 'temporary failure: too busy. CPU usage: 97%' >&2\nexit 1\n",
+        );
+        // a process it left holds only its stderr
+        let stderr_held = write_script(
+            &dir,
+            "stderr-held-runner",
+            &format!(
+                "sleep 30 >/dev/null &\necho $! > {}/stderr-held.pid\necho no-tsi\nexit 0\n",
+                dir.display()
+            ),
+        );
         let killed = write_script(&dir, "killed-runner", "kill -TERM $$\n");
         let big = write_script(
             &dir,
@@ -493,6 +521,17 @@ pub(crate) mod tests {
         // SAFETY: probing a pid; it was ours and is reaped by init when gone
         assert_ne!(unsafe { libc::kill(left, 0) }, 0, "the lingering child was killed");
         // failures are errors (not "none"), so they are never cached
+        let err = probe_capabilities(&busy, CAPABILITIES_TIMEOUT).err().unwrap();
+        assert!(err.contains("status 1"), "{err}");
+        let started = std::time::Instant::now();
+        let held = probe_capabilities(&stderr_held, CAPABILITIES_TIMEOUT).unwrap();
+        assert!(!held.complete, "not cached: stderr still held");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let left: i32 =
+            std::fs::read_to_string(dir.join("stderr-held.pid")).unwrap().trim().parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // SAFETY: probing a pid that was ours
+        assert_ne!(unsafe { libc::kill(left, 0) }, 0, "the stderr holder was killed");
         let err = probe_capabilities(&temporary, CAPABILITIES_TIMEOUT).err().unwrap();
         assert!(err.contains("status 75"), "{err}");
         let err = probe_capabilities(&killed, CAPABILITIES_TIMEOUT).err().unwrap();
