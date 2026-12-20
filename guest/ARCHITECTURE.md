@@ -397,10 +397,12 @@ also closes the session's output pipes.
 **exec_hangup** (the exec's client went away) closes the session's stdin
 (not a pty's), sends SIGHUP to its process group and marks it hung up: until
 the host's SIGKILL it completes only once its process group has no live
-member, seen twice 100 ms apart (a `/proc` scan: zombies do not count, a
-zombie main thread whose other threads run does, and an entry that cannot
+member, seen twice at least 100 ms apart (a `/proc` scan, made at most once
+per 100 ms whatever else wakes the loop: zombies do not count, a zombie main
+thread whose other threads run does, and an entry or a listing that cannot
 be read counts as live), so a member that ignores SIGHUP keeps it until
-then. After the SIGKILL the group no longer counts.
+then. After the SIGKILL the group no longer counts, nor does the group of a
+command that had to be reaped at its exit (no children list).
 
 ### 4.5 File operations
 

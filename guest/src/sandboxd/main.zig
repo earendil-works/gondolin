@@ -181,14 +181,18 @@ const Daemon = struct {
     /// the number of its process group) names nothing else while signals may
     /// still be sent to it; every other child (orphans re-parented to us) is
     /// reaped.  Without `/proc/self/task/<tid>/children` everything is
-    /// reaped at once, commands included.
+    /// reaped at once, commands included.  The kernel documents that list as
+    /// exact only for stopped children: an orphan missed now stays a zombie
+    /// until the next SIGCHLD reads it again (orphans count for nothing).
     fn reapChildren(self: *Daemon) void {
         sys.drainSignalfd(self.sigchld_fd);
         const now = sys.monotonicMs();
         const kids = sys.children(self.gpa) orelse {
             while (sys.reapAny()) |child| {
                 for (self.sessions.values()) |session| {
-                    if (session.pid != child.pid) continue;
+                    // a session whose child was reaped before may share the
+                    // number of a new child: not its exit
+                    if (session.pid != child.pid or !session.unreaped()) continue;
                     if (session.status == null) {
                         session.onExit(child.status, false, now);
                     } else {
@@ -208,7 +212,7 @@ const Daemon = struct {
         }
         kids: for (kids) |pid| {
             for (self.sessions.values()) |session| {
-                if (session.pid == pid) continue :kids;
+                if (session.pid == pid and session.unreaped()) continue :kids;
             }
             _ = sys.reapPid(pid);
         }

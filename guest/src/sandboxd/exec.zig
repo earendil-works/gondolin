@@ -112,6 +112,12 @@ pub const Session = struct {
         self.reap();
     }
 
+    /// Whether the child is not reaped yet (running, or a kept zombie): only
+    /// then does its pid name it.
+    pub fn unreaped(self: *const Session) bool {
+        return self.status == null or self.zombie;
+    }
+
     /// Reaps the kept zombie (the session ends: its number is free again).
     pub fn reap(self: *Session) void {
         if (!self.zombie) return;
@@ -130,6 +136,10 @@ pub const Session = struct {
         if (!self.hung_up or self.killed or self.pid <= 0) return true;
         // a reaped child's group may be another one by now: not waited for
         if (!self.zombie) return true;
+        // checked at most once per interval (other events wake the loop too)
+        if (self.group_check_ms) |at| {
+            if (sys.monotonicMs() < at) return false;
+        }
         // seen without live members twice, a check apart (a scan of /proc can
         // miss a process forked and its parent gone meanwhile)
         if (sys.groupHasLiveMembers(self.pid)) {
@@ -645,4 +655,24 @@ test "exit status mapping" {
     try testing.expectEqual(protocol.ExecResponse{ .exit_code = 3 }, session.termination());
     session.status = 9;
     try testing.expectEqual(protocol.ExecResponse{ .exit_code = 137, .signal = 9 }, session.termination());
+}
+
+test "a hung-up group is checked at most once per interval" {
+    // a group number nothing uses: every scan finds it empty
+    var session: Session = .{ .gpa = testing.allocator, .id = 1, .pid = 0x3ffffff0, .pty = false };
+    session.status = 0;
+    session.zombie = true;
+    session.hung_up = true;
+    defer session.zombie = false;
+    try testing.expect(session.unreaped());
+    // the first scan sees it empty, a second one at once is not made
+    try testing.expect(!session.isDone());
+    try testing.expect(session.group_check_ms != null);
+    try testing.expect(!session.isDone());
+    // a check apart: seen empty twice
+    session.group_check_ms = 0;
+    try testing.expect(session.isDone());
+    // reaped before: its pid names nothing of it any more
+    session.zombie = false;
+    try testing.expect(!session.unreaped());
 }

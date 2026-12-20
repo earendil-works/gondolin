@@ -650,7 +650,8 @@ pub fn groupHasLiveMembers(pgid: pid_t) bool {
     defer dir.deinit();
     var path_buf: [64]u8 = undefined;
     var buf: [512]u8 = undefined;
-    while (dir.next()) |entry| {
+    // a listing that fails part way cannot tell: counts as alive
+    while (dir.nextChecked() catch return true) |entry| {
         const pid = std.fmt.parseInt(pid_t, entry.name, 10) catch continue;
         const path = std.mem.printSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch continue;
         const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |err| switch (err) {
@@ -659,7 +660,20 @@ pub fn groupHasLiveMembers(pgid: pid_t) bool {
             // cannot tell: counts as alive
             else => return true,
         };
-        const n = read(fd, &buf) catch 0;
+        const n = while (true) {
+            const rc = linux.read(fd, &buf, buf.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => break rc,
+                .INTR => continue,
+                // gone meanwhile
+                .SRCH => break 0,
+                // cannot tell: counts as alive
+                else => {
+                    close(fd);
+                    return true;
+                },
+            }
+        };
         close(fd);
         // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens
         const stat = buf[0..n];

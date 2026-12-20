@@ -779,6 +779,85 @@ test("session socket (sdk owner, qemu): a hung-up command's group number is neve
 });
 
 /**
+ * Where sandboxd cannot read its children list it reaps every child at once
+ * (commands included). A later command handed the number of an earlier one
+ * that was reaped already gets its own exit, and file operations go on
+ * (QEMU: `ns_last_pid`; the list is hidden with a bind mount in this VM).
+ */
+test("session socket (sdk owner, qemu): without the children list a reused number keeps its own exit", {
+  skip,
+  timeout,
+}, async (t) => {
+  const reason = await needsHangupImage();
+  if (reason) return t.skip(reason);
+  const vm = await VM.create({ sandbox: { vmm: "qemu" } });
+  t.after(() => vm.close());
+  try {
+    await vm.start();
+  } catch (err) {
+    return t.skip(`qemu unavailable: ${(err as Error).message}`);
+  }
+  const { socketPath } = (await findSession(vm.id))!;
+  const has = await vm.exec([
+    "/bin/sh",
+    "-c",
+    "test -w /proc/sys/kernel/ns_last_pid",
+  ]);
+  if (has.exitCode !== 0) return t.skip("the guest kernel has no ns_last_pid");
+  const hidden = await vm.exec([
+    "/bin/sh",
+    "-c",
+    "mkdir -p /tmp/no-task && mount --bind /tmp/no-task /proc/1/task && ! test -e /proc/self/task/1/children",
+  ]);
+  if (hidden.exitCode !== 0)
+    return t.skip(`cannot hide the list: ${hidden.stderr}`);
+  // A: its shell ends at once (reaped), a process outside its group keeps
+  // its output open
+  const a = await connect(socketPath);
+  a.send({
+    type: "exec",
+    id: 1,
+    cmd: "/bin/sh",
+    argv: ["-c", "echo $$; setsid sleep 600 & exit 0"],
+  });
+  for (let i = 0; i < 100 && !a.output().trim(); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const pid = Number(a.output().trim().split("\n")[0]);
+  await new Promise((r) => setTimeout(r, 300));
+  await vm.exec([
+    "/bin/sh",
+    "-c",
+    `echo ${pid - 1} > /proc/sys/kernel/ns_last_pid`,
+  ]);
+  const b = await connect(socketPath);
+  try {
+    b.send({
+      type: "exec",
+      id: 2,
+      cmd: "/bin/sh",
+      argv: ["-c", "echo $$; exit 3"],
+    });
+    const response = await b.waitResponse(2, 10_000);
+    assert.equal(Number(b.output().trim()), pid, "B did not reuse A's number");
+    assert.equal(response?.exit_code, 3, "B's exit was lost");
+    // A ends with its client (its output closed at the SIGKILL): nothing
+    // keeps the file operations waiting
+    a.close();
+    await new Promise((r) => setTimeout(r, 2500));
+    const text = await Promise.race([
+      vm.fs.readFile("/etc/hostname", { encoding: "utf8" }),
+      new Promise<string>((r) => setTimeout(() => r("timed out"), 5000)),
+    ]);
+    assert.notEqual(text, "timed out");
+  } finally {
+    a.close();
+    b.close();
+    await run(socketPath, "pkill -x -f 'sleep 600' || true");
+  }
+});
+
+/**
  * An SDK on a daemon older than its errors' `final` (an overridden or
  * remote gondolind): its sessions do not claim `final_errors`, and an
  * invalid signal is still refused without losing the command.
