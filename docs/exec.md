@@ -418,13 +418,14 @@ socket) the session hangs the command up, as a terminal going away does:
   built before this version, among them the published image until the next
   image release) about 16 MiB more after it, so what is still buffered in
   the pipe is read and the exec ends; past that, the credit comes back at
-  about 1 MiB per second, so a process outside the group that keeps writing
-  to the command's output streams slowly, and its pipe still empties once
-  it ends.
+  most once a second, up to the command's output window (at most 1 MiB), so
+  a process outside the group that keeps writing to the command's output
+  streams slowly, and its pipe still empties once it ends.
 
-What ends with it: every process still in the command's process group, also
-one that ignores `SIGHUP`, and whatever the command ends itself on `SIGHUP`
-or end of input. An interactive shell (`bash -i`, what `gondolin attach`
+What ends with it: every process still in the command's process group (also
+one that ignores `SIGHUP`, at the `SIGKILL`; with images before this version
+only while the command itself runs or its group still exists), and whatever
+the command ends itself on `SIGHUP` or end of input. An interactive shell (`bash -i`, what `gondolin attach`
 runs) sends `SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the
 commands they started. A process that left the group on its own (`setsid`, a
 daemon, a job of a shell that was killed rather than hung up) and is not
@@ -443,9 +444,10 @@ cannot be signalled at all: their commands only get their stdin closed.
 
 A disconnect before the guest finished booting waits for the guest to
 announce what it supports (`vfs_ready`) and takes effect then, with any
-image that can signal; its grace starts then. Signals sent meanwhile keep
-their order (32 at most per command; more are refused with
-`signal_queue_full`), but a signal sent right with its `exec` reaches the
+image that can signal; its grace starts when the hang-up is queued for the
+guest. Signals sent meanwhile keep their order (32 at most per command; more
+are refused with `signal_queue_full`, except a `SIGKILL`, which replaces the
+last one queued), but a signal sent right with its `exec` reaches the
 command only with an image built with this version (older `sandboxd`
 signals the group before the command has created it). A guest that has not
 announced itself 30 s after it first spoke is treated as one that cannot
@@ -464,8 +466,8 @@ the session's queue limit, `signal_queue_full`; and `duplicate_id`, which
 names the command or snapshot already running under that id). A `final:
 false` refusal of `stdin` still means those bytes never reached the command:
 `vm.exec()` fails then (and kills the command) rather than finish with part
-of its input, and paces its own stdin so the session never has to refuse
-it. Errors without an `id` concern the connection. A session records what
+of its input. It paces its own stdin to the session's queue limits, so it
+is refused only when another client of the same session fills them. Errors without an `id` concern the connection. A session records what
 its socket supports in its metadata (`features` in `<uuid>.json`):
 `stdin_ack`, `exec_signal`, and `final_errors` when its daemon's errors
 carry `final` (an SDK on an older `gondolind` leaves it out; clients then
