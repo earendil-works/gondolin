@@ -476,8 +476,9 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
     type Outgoing = (u8, Vec<u8>, Option<SnapshotOutcome>);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let snapshot_done = ctx.snapshot_done.clone();
-    // dropped when a snapshot's answer timed out: the connection ends
-    let (cut_tx, mut cut_rx) = mpsc::unbounded_channel::<()>();
+    // set when a snapshot's answer timed out: the connection ends
+    let (cut_tx, cut_rx) = tokio::sync::watch::channel(false);
+    let mut reader_cut = cut_rx.clone();
     let writer = {
         let snapshot_done = snapshot_done.clone();
         tokio::spawn(async move {
@@ -496,7 +497,11 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     }
                 }
             };
-            let _ = select2(Box::pin(write_all), Box::pin(cut_rx.recv())).await;
+            let mut cut_rx = cut_rx;
+            let cut = async move {
+                let _ = cut_rx.wait_for(|cut| *cut).await;
+            };
+            let _ = select2(Box::pin(write_all), Box::pin(cut)).await;
             // answers still queued are reported, not lost
             out_rx.close();
             while let Some((_, _, snapshot)) = out_rx.recv().await {
@@ -528,8 +533,17 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
     };
 
     loop {
-        let frame = match read_client_frame(&mut rd).await {
-            Ok(Some(f)) => f,
+        // a snapshot answer that timed out ends the connection: its
+        // commands are hung up like any disconnected client's
+        let read = select2(
+            Box::pin(read_client_frame(&mut rd)),
+            Box::pin(async {
+                let _ = reader_cut.wait_for(|cut| *cut).await;
+            }),
+        )
+        .await;
+        let frame = match read {
+            gondolind::util::Either::Left(Ok(Some(f))) => f,
             _ => break,
         };
         let Ok(msg) = std::str::from_utf8(&frame)
@@ -802,7 +816,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     ));
                     tokio::time::sleep(SNAPSHOT_ANSWER_TIMEOUT).await;
                     if outcome.lock().unwrap().is_some() {
-                        let _ = cut.send(());
+                        let _ = cut.send(true);
                         report_snapshot(&outcome, &snapshot_done);
                     }
                 });
