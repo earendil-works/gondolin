@@ -365,13 +365,30 @@ pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
     loop {
         // resolved afresh on each attempt: the file the lock is keyed on is
         // the one the VM gets (see `DiskLock::disk`)
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("cannot open root disk {}: {e}", path.display()))?;
+        // a symlink being renamed over can briefly fail to read on APFS
+        // (EINVAL): asked again, a few times
+        let transient = |e: &std::io::Error| e.raw_os_error() == Some(libc::EINVAL);
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if transient(&e) && attempts < LOCK_RETRIES => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(format!("cannot open root disk {}: {e}", path.display())),
+        };
         if !meta.is_file() {
             return Ok(None);
         }
-        let real = std::fs::canonicalize(path)
-            .map_err(|e| format!("cannot resolve root disk {}: {e}", path.display()))?;
+        let real = match std::fs::canonicalize(path) {
+            Ok(r) => r,
+            Err(e) if transient(&e) && attempts < LOCK_RETRIES => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(format!("cannot resolve root disk {}: {e}", path.display())),
+        };
         let lock_path =
             real.with_file_name(format!(".gondolin-disk-{}-{}.lock", meta.dev(), meta.ino()));
         let created = std::fs::OpenOptions::new()
