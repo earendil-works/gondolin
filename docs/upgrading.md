@@ -34,8 +34,11 @@ A command started through a session's socket (`gondolin exec --sock`,
 `gondolin attach`, `connectToSession()`) is now hung up when its client goes
 away (stdin closed, `SIGHUP`, `SIGKILL` 1.5 s later), as a terminal's command
 is. Anything that relied on `gondolin exec --sock … &` outliving the CLI must
-keep the client running, or start the work detached inside the guest
-(`setsid`, `nohup` with its output redirected).
+keep the client running, or start the work in its own session inside the
+guest with its input and output redirected (`setsid cmd </dev/null >log 2>&1
+&`): `nohup` alone stays in the command's process group and is killed with
+it, and a process that keeps the command's output open holds its exec (on
+images built with this version its writes fail after the `SIGKILL`).
 
 Clients of the socket protocol:
 
