@@ -382,12 +382,12 @@ the session.  Messages for that id afterwards get `unknown_id`.
 (`kill(-pid, signal)`): the command and everything it started that stayed in
 the group, in both modes.  Right after the fork the group may not exist yet
 (the child has not called `setsid`): then the child itself gets the signal,
-but only while it is not reaped (its pid could name another process
-after).  Once the child is reaped the group is signalled only while it is
-known to be the command's: it is checked at the reap, at each signal and
-every second while the session lasts, and once seen empty it is never
-signalled again (its number is free then and may come round for another
-group; it cannot while the group has members).  A group that is already
+but only while it has not exited.  An exited child stays a zombie until
+its session ends (its exit is read with `waitid(WNOWAIT)`; other children
+are reaped through `/proc/self/task/<tid>/children`), so the group's number
+names no other group while signals may still come.  Without that file every
+child is reaped at once, and a reaped command's group is not signalled any
+more.  A group that is already
 gone is ignored; a signal outside 1–64 →
 `error{id, "invalid_request", "invalid signal"}`; finished sessions →
 `unknown_id`.  The session then completes as usual and reports the signal in
@@ -396,10 +396,11 @@ also closes the session's output pipes.
 
 **exec_hangup** (the exec's client went away) closes the session's stdin
 (not a pty's), sends SIGHUP to its process group and marks it hung up: until
-the host's SIGKILL it completes only once its process group is empty
-(`kill(-pid, 0)` → `ESRCH`), so a member that ignores SIGHUP keeps it until
-then. After the SIGKILL the group no longer counts (a zombie whose parent
-left the group would otherwise keep it forever).
+the host's SIGKILL it completes only once its process group has no live
+member, seen twice 100 ms apart (a `/proc` scan: zombies do not count, a
+zombie main thread whose other threads run does, and an entry that cannot
+be read counts as live), so a member that ignores SIGHUP keeps it until
+then. After the SIGKILL the group no longer counts.
 
 ### 4.5 File operations
 

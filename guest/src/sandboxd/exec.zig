@@ -97,6 +97,8 @@ pub const Session = struct {
     /// next check of a hung-up session's group (monotonic `ms`): a member
     /// that ends gives no event here
     group_check_ms: ?u64 = null,
+    /// the last check found no live member of the group
+    group_seen_empty: bool = false,
     /// pty: monotonic deadline after which the master is closed, in `ms`
     exit_deadline_ms: ?u64 = null,
     /// pty: output bytes still accepted after the child exited
@@ -117,21 +119,28 @@ pub const Session = struct {
         _ = sys.reapPid(self.pid);
     }
 
-    /// Whether the session is finished: the child was reaped and all output
-    /// streams reached EOF (or were force-closed), and after a hang-up its
-    /// process group is empty (a member that ignores SIGHUP keeps it until
-    /// the SIGKILL; the group's number stays allocated while it has members,
-    /// so it names no other group meanwhile).
+    /// Whether the session is finished: the child exited and all output
+    /// streams reached EOF (or were force-closed), and after a hang-up, until
+    /// the SIGKILL, its process group has no live member (zombies do not
+    /// count; one that ignores SIGHUP keeps it until the SIGKILL). The exited
+    /// child itself stays a zombie until the session ends, so the group's
+    /// number names no other group meanwhile.
     pub fn isDone(self: *Session) bool {
         if (self.status == null or self.stdout.fd != null or self.stderr.fd != null) return false;
         if (!self.hung_up or self.killed or self.pid <= 0) return true;
         // a reaped child's group may be another one by now: not waited for
         if (!self.zombie) return true;
+        // seen without live members twice, a check apart (a scan of /proc can
+        // miss a process forked and its parent gone meanwhile)
         if (sys.groupHasLiveMembers(self.pid)) {
-            self.group_check_ms = sys.monotonicMs() + group_check_interval_ms;
-            return false;
+            self.group_seen_empty = false;
+        } else if (self.group_seen_empty) {
+            return true;
+        } else {
+            self.group_seen_empty = true;
         }
-        return true;
+        self.group_check_ms = sys.monotonicMs() + group_check_interval_ms;
+        return false;
     }
 
     pub fn termination(self: *const Session) protocol.ExecResponse {

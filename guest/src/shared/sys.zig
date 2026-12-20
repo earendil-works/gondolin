@@ -610,29 +610,36 @@ pub fn reapPid(pid: pid_t) ?u32 {
 }
 
 /// The children of this process (`/proc/self/task/<tid>/children`: as PID 1
-/// also the orphans re-parented to it) into `out`; null when the kernel
-/// does not provide the file.
-pub fn children(out: []pid_t) ?[]pid_t {
+/// also the orphans re-parented to it), all of them, read before any is
+/// reaped (the file changes as children go); null when the kernel does not
+/// provide the file or it cannot be read whole.
+pub fn children(gpa: std.mem.Allocator) ?[]pid_t {
     var path_buf: [64]u8 = undefined;
     const tid = linux.gettid();
     const path = std.mem.printSentinel(&path_buf, "/proc/self/task/{d}/children", .{tid}, 0) catch return null;
     const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
     defer close(fd);
-    var buf: [16 * 1024]u8 = undefined;
-    var len: usize = 0;
-    while (len < buf.len) {
-        const n = read(fd, buf[len..]) catch return null;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = read(fd, &buf) catch return null;
         if (n == 0) break;
-        len += n;
+        text.appendSlice(gpa, buf[0..n]) catch return null;
     }
-    var count: usize = 0;
-    var it = std.mem.tokenizeScalar(u8, buf[0..len], ' ');
+    var pids: std.ArrayList(pid_t) = .empty;
+    var it = std.mem.tokenizeAny(u8, text.items, " \n");
     while (it.next()) |word| {
-        if (count == out.len) break;
-        out[count] = std.fmt.parseInt(pid_t, std.mem.trim(u8, word, " \n"), 10) catch continue;
-        count += 1;
+        const pid = std.fmt.parseInt(pid_t, word, 10) catch continue;
+        pids.append(gpa, pid) catch {
+            pids.deinit(gpa);
+            return null;
+        };
     }
-    return out[0..count];
+    return pids.toOwnedSlice(gpa) catch {
+        pids.deinit(gpa);
+        return null;
+    };
 }
 
 /// Whether process group `pgid` has a member that is not a zombie (zombies
@@ -646,7 +653,12 @@ pub fn groupHasLiveMembers(pgid: pid_t) bool {
     while (dir.next()) |entry| {
         const pid = std.fmt.parseInt(pid_t, entry.name, 10) catch continue;
         const path = std.mem.printSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch continue;
-        const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch continue;
+        const fd = openZ(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch |err| switch (err) {
+            // gone meanwhile
+            error.FileNotFound => continue,
+            // cannot tell: counts as alive
+            else => return true,
+        };
         const n = read(fd, &buf) catch 0;
         close(fd);
         // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens
@@ -656,9 +668,24 @@ pub fn groupHasLiveMembers(pgid: pid_t) bool {
         const state = fields.next() orelse continue;
         _ = fields.next() orelse continue; // ppid
         const pgrp = std.fmt.parseInt(pid_t, fields.next() orelse continue, 10) catch continue;
-        if (pgrp == pgid and state[0] != 'Z' and state[0] != 'X') return true;
+        if (pgrp != pgid) continue;
+        if (state[0] != 'Z' and state[0] != 'X') return true;
+        // a zombie main thread whose other threads still run (it called
+        // pthread_exit): alive
+        if (taskCount(pid) != 1) return true;
     }
     return false;
+}
+
+/// Threads of process `pid` (`/proc/<pid>/task`); 0 when it cannot be read.
+fn taskCount(pid: pid_t) usize {
+    var path_buf: [64]u8 = undefined;
+    const path = std.mem.printSentinel(&path_buf, "/proc/{d}/task", .{pid}, 0) catch return 0;
+    var dir = DirIterator.open(path.ptr) catch return 0;
+    defer dir.deinit();
+    var count: usize = 0;
+    while (dir.next()) |_| count += 1;
+    return count;
 }
 
 /// Block until `pid` exits and reap it.

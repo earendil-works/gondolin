@@ -185,18 +185,23 @@ const Daemon = struct {
     fn reapChildren(self: *Daemon) void {
         sys.drainSignalfd(self.sigchld_fd);
         const now = sys.monotonicMs();
-        var buf: [4096]sys.pid_t = undefined;
-        const kids = sys.children(&buf) orelse {
+        const kids = sys.children(self.gpa) orelse {
             while (sys.reapAny()) |child| {
                 for (self.sessions.values()) |session| {
-                    if (session.pid == child.pid and session.status == null) {
+                    if (session.pid != child.pid) continue;
+                    if (session.status == null) {
                         session.onExit(child.status, false, now);
-                        break;
+                    } else {
+                        // a kept zombie reaped after all: its number is
+                        // free, never signal it again
+                        session.zombie = false;
                     }
+                    break;
                 }
             }
             return;
         };
+        defer self.gpa.free(kids);
         for (self.sessions.values()) |session| {
             if (session.status != null) continue;
             if (sys.exitedChild(session.pid)) |status| session.onExit(status, true, now);
