@@ -251,11 +251,17 @@ fn rebase_checkpoint(checkpoint: &Path, rootfs: &Path, format: Format) -> Result
 /// shared, so two VMs never write one disk (or one reads while another
 /// writes). It is a `flock` on a lock file next to the disk
 /// (`.gondolin-disk-<dev>-<inode>.lock` in the directory of the disk's real
-/// path, so symlinks and hard links in one directory share it): every
-/// process that opens the disk sees it, whatever its cache directory. Not
-/// the disk itself: on macOS `flock` and QEMU's own `fcntl` image locks
-/// exclude each other. The last holder removes the file. A disk in a
-/// directory where the lock file cannot be created is not locked.
+/// path, mode `0644` whatever the umask, so every user's VMs can take it;
+/// symlinks and hard links in one directory share it): every process that
+/// opens the disk sees it, whatever its cache directory. Not the disk
+/// itself: on macOS `flock` and QEMU's own `fcntl` image locks exclude each
+/// other. The last holder removes the file.
+///
+/// Where it cannot be taken: in a read-only location (a directory nobody
+/// may write to, a read-only filesystem) without a lock file there the disk
+/// is not locked; for any other reason (an existing lock file this process
+/// may not open, a filesystem without `flock`) a writable disk is refused
+/// and a read-only one is not locked.
 #[derive(Debug)]
 pub struct DiskLock {
     file: std::fs::File,
@@ -267,7 +273,7 @@ impl Drop for DiskLock {
         use std::os::fd::AsRawFd;
         // removed only by a holder that can make its lock exclusive (no
         // other holder); takers check that the file they locked is still
-        // the one at the path
+        // the one at the path (and retry a lock refused meanwhile)
         // SAFETY: flock on a descriptor this lock owns.
         if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             let _ = std::fs::remove_file(&self.path);
@@ -275,11 +281,15 @@ impl Drop for DiskLock {
     }
 }
 
+/// Times a lock refused as in use is tried again (a holder that is just
+/// letting go makes its lock exclusive for a moment, see [`DiskLock`])
+const LOCK_RETRIES: u32 = 10;
+
 /// Takes the [`DiskLock`] of `vm`'s root disk when it is the controller's
 /// own regular file (images, overlays and block devices are not locked).
 pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let Some(disk) = vm.root_disk.as_ref() else { return Ok(None) };
     if disk.mode.is_some() || disk.path.is_empty() {
         return Ok(None);
@@ -295,42 +305,71 @@ pub fn lock_own_disk(vm: &VmConfig) -> Result<Option<DiskLock>, String> {
         real.with_file_name(format!(".gondolin-disk-{}-{}.lock", meta.dev(), meta.ino()));
     let writer = !disk.read_only && !disk.snapshot;
     let op = if writer { libc::LOCK_EX } else { libc::LOCK_SH };
+    // a writable disk needs the lock; a read-only one goes without it
+    let cannot = |why: String| -> Result<Option<DiskLock>, String> {
+        if writer {
+            Err(format!(
+                "cannot lock root disk {} ({why}): a writable root disk is not used without its lock",
+                path.display()
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let read_only_location = |e: &std::io::Error| {
+        matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS))
+    };
+    let mut attempts = 0;
     loop {
-        let file = match std::fs::OpenOptions::new()
+        let created = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o644)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)
-            .or_else(|_| {
-                std::fs::OpenOptions::new()
+            .open(&lock_path);
+        let file = match created {
+            Ok(f) => {
+                // readable by everyone whatever the umask: other users'
+                // VMs of this disk must be able to take it too
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
+                f
+            }
+            Err(create) => {
+                match std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&lock_path)
-            }) {
-            Ok(f) => f,
-            // a directory nobody may write to: unlocked
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::EROFS) => return Ok(None),
-            Err(e) => return Err(format!("cannot open {}: {e}", lock_path.display())),
+                {
+                    Ok(f) => f,
+                    // no lock file, and none can be made here: unlocked
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && read_only_location(&create) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return cannot(format!("{}: {e}", lock_path.display())),
+                }
+            }
         };
         // SAFETY: flock on a descriptor this function owns.
         if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } != 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::WouldBlock {
+                attempts += 1;
+                if attempts <= LOCK_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 return Err(format!(
                     "root disk {} is in use by another VM{}",
                     path.display(),
                     if writer { "" } else { " that writes it" }
                 ));
             }
-            // no flock here (some network filesystems): unlocked
-            if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOLCK | libc::EOPNOTSUPP)) {
-                return Ok(None);
-            }
-            return Err(format!("cannot lock root disk {}: {e}", path.display()));
+            return cannot(format!("flock {}: {e}", lock_path.display()));
         }
         // the last holder may have removed the file meanwhile: lock the
         // one that is there
@@ -370,6 +409,12 @@ pub fn prepare(
         // the controller's own disk
         if disk.path.is_empty() {
             return Err("root_disk.path is required".into());
+        }
+        // the file itself, not a symlink to it: an export moves the disk,
+        // and moving a link would leave the data behind (or make the file
+        // a link to itself when the checkpoint path is the file)
+        if let Ok(real) = std::fs::canonicalize(&disk.path) {
+            disk.path = real.display().to_string();
         }
         let format = Format::parse(&disk.format)?;
         let path = Path::new(&disk.path);
@@ -1008,6 +1053,72 @@ mod tests {
         assert!(lock.exists(), "another reader still holds it");
         drop(r2);
         assert!(!lock.exists());
+    }
+
+    /// Where the lock file cannot be made (a directory nobody may write
+    /// to), a disk without one starts unlocked, writable or not. An
+    /// existing lock file that cannot be opened refuses a writer (another
+    /// user's VM may write the disk) but not a reader. Lock files are
+    /// readable by everyone.
+    #[test]
+    fn locks_where_they_cannot_be_made_or_opened() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = TempDir::new("lockperm");
+        let dir = t.0.join("disks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("box.raw");
+        std::fs::write(&raw, vec![0u8; 4096]).unwrap();
+        let vm = |read_only: bool| VmConfig {
+            root_disk: Some(RootDisk { read_only, ..disk(None, &raw, "raw") }),
+            ..crate::tests::test_vm()
+        };
+        let meta = std::fs::metadata(&raw).unwrap();
+        let lock = std::fs::canonicalize(&dir).unwrap().join(format!(
+            ".gondolin-disk-{}-{}.lock",
+            meta.dev(),
+            meta.ino()
+        ));
+        // set explicitly (a umask of 077 would otherwise make it private)
+        let held = lock_own_disk(&vm(false)).unwrap().unwrap();
+        assert_eq!(std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777, 0o644);
+        drop(held);
+        // a read-only directory without a lock file: unlocked, both ways
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let readonly_dir = (lock_own_disk(&vm(false)), lock_own_disk(&vm(true)));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(readonly_dir.0, Ok(None)), "{:?}", readonly_dir.0);
+        assert!(matches!(readonly_dir.1, Ok(None)), "{:?}", readonly_dir.1);
+        // an existing lock file this process may not open
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let writer = lock_own_disk(&vm(false));
+        let reader = lock_own_disk(&vm(true));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // SAFETY: geteuid has no preconditions
+        if unsafe { libc::geteuid() } != 0 {
+            let err = writer.unwrap_err();
+            assert!(err.contains("not used without its lock"), "{err}");
+            assert!(matches!(reader, Ok(None)), "{reader:?}");
+        }
+    }
+
+    /// An own disk named through a symlink is attached (and later moved by
+    /// an export) as the file itself: moving the link would leave the data
+    /// behind, or make the file a link to itself when the checkpoint path
+    /// is the file.
+    #[test]
+    fn own_disks_behind_symlinks_are_the_files_themselves() {
+        let t = TempDir::new("ownlink");
+        let real = t.0.join("real.qcow2");
+        std::fs::write(&real, qcow2::new_image(1 << 20, None).unwrap()).unwrap();
+        let alias = t.0.join("alias.qcow");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut vm =
+            VmConfig { root_disk: Some(disk(None, &alias, "qcow2")), ..crate::tests::test_vm() };
+        let p = prepare(&mut vm, &t.0, true, None).unwrap();
+        let canonical = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(vm.root_disk.unwrap().path, canonical.display().to_string());
+        assert_eq!(p.unwrap().path, canonical);
     }
 
     #[test]

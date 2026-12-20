@@ -343,7 +343,10 @@ fn start_watchdog(
         .arg(pid.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        // not the daemon's stderr: it outlives the daemon's own redirection
+        // (a detached serve points its stderr elsewhere after its handoff,
+        // and a temporary log would stay open for the VM's life)
+        .stderr(Stdio::null());
     // like the VMM: only the daemon's exit (stdin EOF) may end it
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.spawn()
