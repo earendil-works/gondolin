@@ -21,6 +21,12 @@ VM is now refused instead of booted when:
   example on a remote machine or through `GONDOLIN_NATIVE_BIN`): upgrade
   `gondolind` there too.
 
+A runner whose `--capabilities` hangs (5 s), is killed or exits with a status
+other than 0 (or 1 with its usage, as runners before `--capabilities` do) is
+refused too, with "could not determine whether … has the no-tsi capability";
+such a failure is not remembered, so the next start asks again. A start
+refused this way needs a new `VM` or another `vm.start()`; both probe again.
+
 VMs with a network device are not affected.
 
 ## Upgrading from 0.14

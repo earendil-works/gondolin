@@ -624,10 +624,15 @@ EOF on a pipe from the daemon). `configure` carries:
   device is added and which turns the guest's inet sockets into unmediated
   sockets of the runner. For a VM without a network device the daemon
   refuses runners that lack the `no-tsi` capability (`--capabilities`, probed
-  in a process group of its own, 5 s for its exit and output; a failed probe
-  refuses the start without being cached) and starts the runner with `--config-no-tsi <path>`, an
-  argument older runners reject, so a runner swapped after the probe cannot
-  boot it with TSI either. `hello.features` lists `krun.no_tsi`, and the TS
+  in a process group of its own, 5 s for its exit and output; status 0 is an
+  answer, status 1 with a usage line an old runner without capabilities,
+  anything else, a timeout or an incompletely read answer refuses or counts
+  for this start only, never cached; one probe per start) and starts the
+  runner with `--config-no-tsi <path>`, an argument older runners reject, so
+  a runner swapped after the probe cannot boot it with TSI either. The VMM
+  binary's `--version` check before it (daemon and SDK alike) gets 10 s: it
+  only has to print a line, the probe 5 s on top of it, so a stuck runner is
+  refused within 15 s. `hello.features` lists `krun.no_tsi`, and the TS
   controller refuses a krun VM without a network on a daemon that lacks it
   (a remote daemon older than the SDK would boot it with TSI).
 - Paths or selector: `vm.image` (`name:tag`, build id, directory; empty string
