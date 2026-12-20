@@ -1274,9 +1274,24 @@ for (const [name, cli] of clis()) {
     // nothing was stopped or moved
     assert.equal(await guest(cli, r, "echo alive"), "alive\n");
     assert.ok(fs.existsSync(disk));
+    // any failure but an unknown option counts (a message that happens to
+    // hold "sage" too)
+    await guest(
+      cli,
+      r,
+      fakeSync(`[ "$1" = -f ] && { echo "sync: Bad message" >&2; exit 1; }`),
+    );
+    const bad = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      path.join(dir, "never.qcow2"),
+    ]);
+    assert.notEqual(bad.code, 0, bad.stdout);
+    assert.match(bad.stderr, /Bad message/);
     process.kill(r.ready.pid, "SIGTERM");
     assert.equal(await exitsWithin(r, 30_000), 1, r.stderr());
-    assert.match(r.stderr(), /Input\/output error/);
+    assert.match(r.stderr(), /Bad message/);
 
     // a sync that does not know -f: plain sync, and success
     const second = await qcowDisk(cli, dir);
@@ -1327,14 +1342,92 @@ for (const [name, cli] of clis()) {
     const snap = await run(cli, ["snapshot", r.ready.session, "--output", raw]);
     assert.notEqual(snap.code, 0, snap.stdout);
     assert.match(snap.stderr, /is backed by/);
-    assert.equal(await exitsWithin(r, 30_000), 1, r.stderr());
+    // refused before the VM stopped: it runs on
+    assert.equal(await guest(cli, r, "cat /opt/marker"), "overlay\n");
     assert.equal(fs.statSync(raw).size, size, "the backing file is intact");
     assert.ok(fs.existsSync(disk), "the overlay is in place");
+    process.kill(r.ready.pid, "SIGTERM");
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
     const again = await startServe(cli, { rootDisk: { path: disk } });
     killAfter(t, again);
     assert.equal(await guest(cli, again, "cat /opt/marker"), "overlay\n");
     process.kill(again.ready.pid, "SIGTERM");
     assert.equal(await again.exited, 0, again.stderr());
+  });
+
+  test(`serve (${name} cli): a disk with a relative backing name exports to a checkpoint that boots`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-rel-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.copyFileSync(
+      (await ensureGuestAssets()).rootfsPath,
+      path.join(dir, "myroot.raw"),
+    );
+    const disk = path.join(dir, "d.qcow2");
+    const made = await new Promise<number | null>((resolve) => {
+      const p = spawn(
+        "qemu-img",
+        ["create", "-q", "-f", "qcow2", "-F", "raw", "-b", "myroot.raw", disk],
+        { stdio: "ignore", cwd: dir },
+      );
+      p.on("error", () => resolve(null));
+      p.on("close", resolve);
+    });
+    if (made !== 0) return t.skip("qemu-img unavailable");
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    await guest(cli, r, "echo relative > /opt/marker");
+    // another directory, the backing file's name
+    const output = path.join(dir, "newdir", "myroot.raw");
+    fs.mkdirSync(path.dirname(output));
+    const snap = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      output,
+    ]);
+    assert.equal(snap.code, 0, `${snap.stderr} ${r.stderr()}`);
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+    const booted = await startServe(cli, {
+      rootDisk: { path: output, format: "qcow2" },
+    });
+    killAfter(t, booted);
+    assert.equal(await guest(cli, booted, "cat /opt/marker"), "relative\n");
+    process.kill(booted.ready.pid, "SIGTERM");
+    assert.equal(await booted.exited, 0, booted.stderr());
+  });
+
+  test(`serve (${name} cli): a snapshot of a disk replaced under its path is refused`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-repl-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const disk = await qcowDisk(cli, dir);
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    await guest(cli, r, "echo original > /opt/marker; sync");
+    // the disk in use moved aside, another file in its place
+    const aside = path.join(dir, "aside.qcow2");
+    fs.renameSync(disk, aside);
+    fs.copyFileSync(path.join(dir, "base.qcow2"), disk);
+    const output = path.join(dir, "snap.qcow2");
+    const snap = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      output,
+    ]);
+    assert.notEqual(snap.code, 0, snap.stdout);
+    assert.match(snap.stderr, /replaced/);
+    assert.equal(fs.existsSync(output), false);
+    // refused before anything stopped or moved
+    assert.equal(await guest(cli, r, "cat /opt/marker"), "original\n");
+    assert.ok(fs.existsSync(aside) && fs.existsSync(disk));
+    process.kill(r.ready.pid, "SIGTERM");
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
   });
 
   test(`serve (${name} cli): a snapshot client that stops reading does not hold up the stop`, {
@@ -1459,5 +1552,153 @@ for (const [name, cli] of clis()) {
       process.kill(booted.ready.pid, "SIGTERM");
       assert.equal(await booted.exited, 0, booted.stderr());
     }
+  });
+}
+
+for (const [name, cli] of clis()) {
+  test(`serve (${name} cli): a snapshot is not admitted while a failed one's answer is still undelivered`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-mix-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const disk = await qcowDisk(cli, dir);
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    // the first flush fails, later ones work
+    await guest(
+      cli,
+      r,
+      "touch /tmp/fail-once; " +
+        fakeSync(
+          '[ "$1" = -f ] && [ -e /tmp/fail-once ] && { rm /tmp/fail-once; echo "sync: Input/output error" >&2; exit 1; }',
+        ),
+    );
+    // A: its answer waits behind output it does not read
+    const net = await import("node:net");
+    const a = net.connect(r.ready.socket);
+    await new Promise<void>((res) => a.once("connect", () => res()));
+    t.after(() => a.destroy());
+    a.pause();
+    a.write(
+      frame({
+        type: "exec",
+        id: 1,
+        cmd: "/bin/sh",
+        argv: ["-c", "/bin/busybox dd if=/dev/zero bs=1M count=4 2>/dev/null"],
+        stdout_window: 8 * 1024 * 1024,
+      }),
+    );
+    await new Promise((res) => setTimeout(res, 1000));
+    a.write(
+      frame({ type: "snapshot", id: 2, path: path.join(dir, "a.qcow2") }),
+    );
+    await new Promise((res) => setTimeout(res, 1500));
+    // B meanwhile: refused, the VM runs on
+    const b = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      path.join(dir, "b.qcow2"),
+    ]);
+    assert.notEqual(b.code, 0, b.stdout);
+    assert.match(b.stderr, /already in progress/);
+    assert.equal(fs.existsSync(path.join(dir, "b.qcow2")), false);
+    // A's answer delivered (or given up after 10 s): B's retry is made
+    a.resume();
+    await new Promise((res) => setTimeout(res, 11_000));
+    assert.equal(await guest(cli, r, "echo alive"), "alive\n");
+    const retry = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      path.join(dir, "b.qcow2"),
+    ]);
+    assert.equal(retry.code, 0, `${retry.stderr} ${r.stderr()}`);
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+  });
+
+  test(`serve (${name} cli): a snapshot answer that times out ends its connection and its commands`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const { disk } = await serveDisk(t, "cut");
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    const net = await import("node:net");
+    const sock = net.connect(r.ready.socket);
+    await new Promise<void>((res) => sock.once("connect", () => res()));
+    t.after(() => sock.destroy());
+    sock.pause();
+    sock.write(frame({ type: "exec", id: 1, cmd: "sleep", argv: ["977"] }));
+    sock.write(
+      frame({
+        type: "exec",
+        id: 2,
+        cmd: "/bin/sh",
+        argv: ["-c", "/bin/busybox dd if=/dev/zero bs=1M count=4 2>/dev/null"],
+        stdout_window: 8 * 1024 * 1024,
+      }),
+    );
+    await new Promise((res) => setTimeout(res, 1000));
+    // a raw disk: refused before the VM stops, its answer never read
+    sock.write(
+      frame({
+        type: "snapshot",
+        id: 3,
+        path: path.join(path.dirname(disk), "x.qcow2"),
+      }),
+    );
+    await new Promise((res) => setTimeout(res, 13_000));
+    // the connection was ended: its command was hung up like any other
+    let left = "";
+    for (let i = 0; i < 50; i++) {
+      left = await guest(cli, r, "pgrep -x -f 'sleep 977' || true");
+      if (!left.trim()) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.equal(left.trim(), "", "the command outlived its connection");
+    process.kill(r.ready.pid, "SIGTERM");
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+  });
+
+  test(`serve (${name} cli): a VMM check that hangs is part of the start: a signal ends it`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const dir = fs.mkdtempSync("/tmp/gsv-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    // a QEMU whose --version never answers (and starts a child)
+    for (const name of ["qemu-system-aarch64", "qemu-system-x86_64"]) {
+      fs.writeFileSync(
+        path.join(dir, name),
+        "#!/bin/sh\nsleep 3177 &\nwait\n",
+        {
+          mode: 0o755,
+        },
+      );
+    }
+    const s = spawnServe(cli, { vmm: "qemu" }, [], {
+      PATH: `${dir}:${process.env.PATH}`,
+      GONDOLIN_START_TIMEOUT_MS: "100000",
+    });
+    let stub: number[] = [];
+    for (let i = 0; i < 100 && stub.length === 0; i++) {
+      await new Promise((res) => setTimeout(res, 100));
+      stub = await pgrepF(`${dir}/qemu-system`);
+    }
+    assert.ok(stub.length > 0, "the check runs");
+    process.kill(s.child.pid!, "SIGTERM");
+    assert.equal(await within(s.exited, 15_000, "SIGTERM"), 1);
+    assert.equal(s.stdout(), "", "no ready line");
+    let left: number[] = stub;
+    for (let i = 0; i < 50 && left.length > 0; i++) {
+      await new Promise((res) => setTimeout(res, 100));
+      left = [
+        ...(await pgrepF(`${dir}/qemu-system`)),
+        ...(await pgrepF("^sleep 3177$")),
+      ];
+    }
+    assert.deepEqual(left, [], "the check's processes are gone");
   });
 }
