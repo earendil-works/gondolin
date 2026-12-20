@@ -490,8 +490,8 @@ pub fn config(vm: &VmConfig, args: &ConfigArgs<'_>) -> Result<Value, String> {
         boot_args.push_str(OVERLAY_APPEND);
     }
     // the line as the kernel gets it; on x86_64 Firecracker adds a
-    // `virtio_mmio.device=…` argument per device (root disk, NIC, vsock)
-    // root disk, NIC, vsock and the entropy device (always configured)
+    // `virtio_mmio.device=…` argument per device: root disk, NIC, vsock and
+    // the entropy device (always configured)
     let devices = vm.root_disk.is_some() as usize + args.tap.is_some() as usize + 2;
     let reserve = firecracker_reserve(&boot_args, devices);
     crate::bootcfg::check_cmdline(&boot_args, reserve)?;

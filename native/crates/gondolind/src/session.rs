@@ -1507,12 +1507,7 @@ impl Session {
         if let Some(q) = &rt.qmp_path {
             let _ = std::fs::remove_file(q);
         }
-        // tells the guest's init to mount the virtio-fs tag (older images ignore it)
         let root_ro = self.root_mount_ro;
-        // the kernel command line the guest gets: the virtio-fs tag for its
-        // init (older images ignore it) and, for a read-only view (the root's
-        // device takes the journal replay), `ro`; checked against the
-        // kernel's limit (a cut line would silently drop arguments)
         let krun = qemu::is_krun(&cfg.vm);
         // a view on QEMU relies on its initramfs: checked again at every
         // VMM start (an explicit asset path may have changed since)
@@ -1527,6 +1522,10 @@ impl Session {
                 ))
             })?;
         }
+        // the kernel command line the guest gets: the virtio-fs tag for its
+        // init (older images ignore it) and, for a read-only view (the root's
+        // device takes the journal replay), `ro`; checked against the
+        // kernel's limit (a cut line would silently drop arguments)
         let guest_append = |append: &str| -> Result<String, StartError> {
             let append = match &rt.virtiofs {
                 Some(_) => format!("{append} sandboxfs.virtiofs={}", qemu::VIRTIOFS_TAG),

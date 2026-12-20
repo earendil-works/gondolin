@@ -313,8 +313,9 @@ pub fn with_root_ro(append: &str) -> Result<String, String> {
     // initramfs reads every whitespace-separated word, also after `--`
     if line.split_whitespace().any(|w| w == "rw") || kernel_args(&line).iter().any(|a| a == "rw") {
         return Err(
-            "the root disk is attached read-only, but the kernel command line (sandbox.append) asks \
-             for rw in a form gondolind cannot drop (quoted, or after --): remove it"
+            "the root disk is attached read-only for a journal replay, but the kernel command line \
+             (sandbox.append) asks for rw in a form gondolind cannot drop (quoted, or after --): \
+             remove it"
                 .into(),
         );
     }

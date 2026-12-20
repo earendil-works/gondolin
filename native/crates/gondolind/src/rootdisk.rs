@@ -599,14 +599,19 @@ fn inflate_cluster(compressed: &[u8], cluster: &mut [u8]) -> Result<(), String> 
 pub const IMAGE_FEATURE_ROOT_RO: &str = "root-ro";
 
 /// Whether the initramfs at `initrd` is an image's that implements
-/// `feature`: the `manifest.json` beside it names it as its initramfs (with
-/// a matching checksum when it lists one) and lists the feature. The reason
+/// `feature`: the `manifest.json` beside it names it as its initramfs,
+/// carries its checksum (which must match) and lists the feature. The reason
 /// otherwise. Explicit asset paths from several images, or an initramfs
 /// outside its image directory, cannot be told apart from an old one.
 pub(crate) fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), String> {
     let path = Path::new(initrd);
     let dir = path.parent().unwrap_or(Path::new("."));
     let Some(manifest) = gondolin_assets::manifest::load_manifest(dir) else {
+        if dir.join("manifest.json").exists() {
+            return Err(format!(
+                "the manifest.json beside the initramfs {initrd} cannot be read or parsed"
+            ));
+        }
         return Err(format!("no manifest.json beside the initramfs {initrd}"));
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1782,6 +1787,12 @@ mod tests {
         refused("has no initramfs checksum");
         std::fs::write(image.join("manifest.json"), r#"{"features":["root-ro"]}"#).unwrap();
         refused("names no initramfs");
+        // there but not usable: said so, not "no manifest"
+        std::fs::write(image.join("manifest.json"), r#"{"features":["root-ro"],"assets":{}}"#)
+            .unwrap();
+        refused("cannot be read or parsed");
+        std::fs::write(image.join("manifest.json"), "not json").unwrap();
+        refused("cannot be read or parsed");
         manifest(r#""vsock","root-ro""#, "initramfs.cpio.lz4", &sum);
         let kernel = initrd.display().to_string();
         let mut vm = vm_with(ro(disk(None, &raw, "raw")), &kernel);
