@@ -17,7 +17,7 @@
 //! the image. The controller appends the checkpoint trailer.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gondolin_wire::{RawEnvelope, Value};
 
@@ -197,11 +197,21 @@ impl Session {
                 // refused while the VM still runs: a destination the disk is
                 // backed by, an own disk replaced under its path (the export
                 // would move another file)
+                // (the destination's directory is made first: a path through
+                // it resolves only then), or another running VM's disk
+                if let Some(parent) = dest.as_deref().and_then(Path::parent) {
+                    let _ = std::fs::create_dir_all(parent);
+                }
                 let refused = match (&dest, &self.ckpt.overlay) {
                     (Some(d), Some(overlay)) => overlay.check_destination(d, replaces.as_deref()),
                     _ => Ok(()),
                 }
-                .and_then(|()| self.disk_lock.as_ref().map_or(Ok(()), |lock| lock.check()));
+                .and_then(|()| self.disk_lock.as_ref().map_or(Ok(()), |lock| lock.check()))
+                .and_then(|()| {
+                    dest.iter().chain(replaces.iter()).try_for_each(|d| {
+                        crate::rootdisk::destination_in_use(d, self.disk_lock.as_ref())
+                    })
+                });
                 if let Err(e) = refused {
                     self.ctl.reply_err(CHECKPOINT_EXPORT, id, "invalid_argument", &e);
                     return;

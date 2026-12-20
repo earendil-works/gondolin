@@ -24,12 +24,56 @@ pub struct Overlay {
     pub base: Option<(PathBuf, Format)>,
 }
 
-/// Whether two paths name the same file (canonical paths when both exist).
+/// Whether two paths name the same file (canonical paths: a file that does
+/// not exist by its canonical parent and its name; literally when not even
+/// the parent resolves).
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
+    match (resolved(a), resolved(b)) {
+        (Some(a), Some(b)) => a == b,
         _ => a == b,
     }
+}
+
+fn resolved(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let name = p.file_name()?;
+    if name == ".." || name == "." {
+        return None;
+    }
+    Some(std::fs::canonicalize(p.parent()?).ok()?.join(name))
+}
+
+/// Refuses a checkpoint destination that is the root disk of a running VM
+/// (its lock file beside it is held), unless it is this session's own disk
+/// (`own`: a checkpoint onto the disk's own name). Holding no reservation,
+/// this does not cover a VM that takes the file after the check.
+pub fn destination_in_use(dest: &Path, own: Option<&DiskLock>) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(meta) = std::fs::metadata(dest) else { return Ok(()) };
+    if !meta.is_file() || own.is_some_and(|l| l.identity == (meta.dev(), meta.ino())) {
+        return Ok(());
+    }
+    let Ok(real) = std::fs::canonicalize(dest) else { return Ok(()) };
+    let lock_path =
+        real.with_file_name(format!(".gondolin-disk-{}-{}.lock", meta.dev(), meta.ino()));
+    let Ok(file) =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&lock_path)
+    else {
+        return Ok(());
+    };
+    // SAFETY: flock on a descriptor this function owns (closed on return,
+    // which releases a lock taken here).
+    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if free {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot checkpoint: {} is the root disk of a running VM (choose another destination)",
+        dest.display()
+    ))
 }
 
 /// Collapses the backing chain of `overlay` onto `base` when its backing
@@ -144,13 +188,15 @@ impl Overlay {
         if relative && let Some((backing, format)) = qcow2::backing_chain(&self.path)?.first() {
             set_backing_name(&self.path, backing, *format)?;
         }
-        let chain: Vec<PathBuf> =
-            qcow2::backing_chain(&self.path)?.into_iter().map(|(p, _)| p).collect();
-        refuse_backing_targets(&chain, dest, replaces)?;
+        // the directory first: a path through it (`new/../x`) resolves only
+        // once it exists
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
+        let chain: Vec<PathBuf> =
+            qcow2::backing_chain(&self.path)?.into_iter().map(|(p, _)| p).collect();
+        refuse_backing_targets(&chain, dest, replaces)?;
         std::fs::File::open(&self.path)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {e}", self.path.display()))?;
@@ -928,8 +974,42 @@ mod tests {
         // named directly too
         assert!(overlay.export_to(&raw, None).unwrap_err().contains("is backed by"));
         assert_eq!(std::fs::read(&raw).unwrap(), vec![0x11u8; 4 * 65536]);
+        // through a directory that does not exist yet and back (`new/..`):
+        // the same file once the directory is made, refused
+        let dotted = t.0.join("new").join("..").join("myroot.raw");
+        let err = overlay.export_to(&dotted, None).unwrap_err();
+        assert!(err.contains("is backed by"), "{err}");
+        let dotted = t.0.join("new2").join("..").join("myroot.raw");
+        let err = overlay
+            .export_to(&t.0.join("new2").join(".myroot.raw.partial-1-y"), Some(&dotted))
+            .unwrap_err();
+        assert!(err.contains("is backed by"), "{err}");
+        assert!(d.exists());
+        assert_eq!(std::fs::read(&raw).unwrap(), vec![0x11u8; 4 * 65536]);
         // another destination is fine
         overlay.export_to(&t.0.join("elsewhere.qcow2"), Some(&t.0.join("x.qcow2"))).unwrap();
+    }
+
+    /// A checkpoint never replaces another running VM's root disk (its lock
+    /// is held); this session's own disk is fine (a checkpoint onto its own
+    /// name), and so is a disk nobody uses.
+    #[test]
+    fn checkpoints_never_replace_a_running_vms_disk() {
+        let t = TempDir::new("busydest");
+        let other = t.0.join("other.qcow2");
+        std::fs::write(&other, vec![0u8; 4096]).unwrap();
+        let vm = |path: &Path| VmConfig {
+            root_disk: Some(RootDisk { read_only: false, ..disk(None, path, "raw") }),
+            ..crate::tests::test_vm()
+        };
+        assert!(destination_in_use(&other, None).is_ok(), "nobody uses it");
+        let held = lock_own_disk(&vm(&other)).unwrap().unwrap();
+        let err = destination_in_use(&other, None).unwrap_err();
+        assert!(err.contains("root disk of a running VM"), "{err}");
+        assert!(destination_in_use(&other, Some(&held)).is_ok(), "its own disk");
+        assert!(destination_in_use(&t.0.join("missing.qcow2"), None).is_ok());
+        drop(held);
+        assert!(destination_in_use(&other, None).is_ok());
     }
 
     /// A relative backing name means another file once the disk moves to
