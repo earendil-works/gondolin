@@ -11,6 +11,7 @@ import {
   KRUN_INITRD_FILENAME,
   KRUN_KERNEL_FILENAME,
   ROOTFS_FILENAME,
+  guestImageFeatures,
   writeAssetManifest,
 } from "../src/build/shared.ts";
 import type { BuildConfig } from "../src/build/config.ts";
@@ -65,6 +66,24 @@ test("builder: writeAssetManifest omits krun checksums when krun assets are abse
     assert.equal(manifest.assets.krunInitrd, undefined);
     assert.equal(manifest.checksums.krunKernel, undefined);
     assert.equal(manifest.checksums.krunInitrd, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("builder: exec-hangup is claimed only for a sandboxd that announces it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-features-"));
+  try {
+    const current = path.join(dir, "sandboxd-current");
+    const older = path.join(dir, "sandboxd-older");
+    fs.writeFileSync(
+      current,
+      'binary\0features {"exec_signal","exec_hangup"}\0',
+    );
+    fs.writeFileSync(older, 'binary\0features {"exec_signal"}\0');
+    assert.deepEqual(guestImageFeatures(current), ["vsock", "exec-hangup"]);
+    assert.deepEqual(guestImageFeatures(older), ["vsock"]);
+    assert.deepEqual(guestImageFeatures(path.join(dir, "missing")), ["vsock"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

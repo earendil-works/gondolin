@@ -490,6 +490,21 @@ async function buildGuestBinaries(
   );
 }
 
+/**
+ * The image features its helpers provide: `GUEST_IMAGE_FEATURES`, less
+ * `exec-hangup` when the image's `sandboxd` (at `sandboxdPath`, which may be
+ * an older or overridden binary) does not announce `exec_hangup`.
+ */
+export function guestImageFeatures(sandboxdPath: string): string[] {
+  let announces = false;
+  try {
+    announces = fs.readFileSync(sandboxdPath).includes("exec_hangup");
+  } catch {
+    // unreadable: not claimed
+  }
+  return GUEST_IMAGE_FEATURES.filter((f) => f !== "exec-hangup" || announces);
+}
+
 export function writeAssetManifest(
   outputDir: string,
   config: BuildConfig,
@@ -501,6 +516,8 @@ export function writeAssetManifest(
     digest?: string;
     reference?: string;
   },
+  /** the image's features (default `GUEST_IMAGE_FEATURES`; see {@link guestImageFeatures}) */
+  features: readonly string[] = GUEST_IMAGE_FEATURES,
 ): { manifestPath: string; manifest: AssetManifest } {
   const kernelDst = path.join(outputDir, KERNEL_FILENAME);
   const initramfsDst = path.join(outputDir, INITRAMFS_FILENAME);
@@ -536,7 +553,7 @@ export function writeAssetManifest(
     buildId: computeAssetBuildId({ checksums, arch: config.arch }),
     config,
     buildTime: new Date().toISOString(),
-    features: [...GUEST_IMAGE_FEATURES],
+    features: [...features],
     assets,
     checksums,
   };

@@ -19,6 +19,7 @@ import {
   KRUN_INITRD_FILENAME,
   resolveConfigPath,
   resolveSandboxBinaryPaths,
+  guestImageFeatures,
   writeAssetManifest,
   type BuildOptions,
   type BuildResult,
@@ -187,6 +188,7 @@ export async function buildNative(
     outputDir,
     config,
     alpineBuild.ociSource,
+    guestImageFeatures(binaries.sandboxdPath),
   );
 
   log(`Build complete! Assets written to ${outputDir}`);
