@@ -412,36 +412,54 @@ socket) the session hangs the command up, as a terminal going away does:
   once;
 - if the guest has not reported its end 1.5 s later, its process group gets
   `SIGKILL`;
-- its output is dropped, and the guest may keep writing (up to 16 MiB, and
-  not after the `SIGKILL`) so a command blocked on a full pipe can end.
+- its output is dropped, and the guest may keep writing so a command blocked
+  on a full pipe can end: about 16 MiB until the `SIGKILL`, and on guest
+  images whose `sandboxd` cannot close the pipes at the `SIGKILL` (images
+  built before this version, among them the published image until the next
+  image release) about 16 MiB more after it, so what is still buffered in
+  the pipe is read and the exec ends.
 
 What ends with it: every process still in the command's process group, also
-one that ignores `SIGHUP` (the exec lasts until the group is empty, and the
-`SIGKILL` ends it), and whatever the command ends itself on `SIGHUP` or end
-of input. An interactive shell (`bash -i`, what `gondolin attach` runs) sends
-`SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the commands they
-started. A process that left the group on its own (`setsid`, a daemon, a job
-of a shell that was killed rather than hung up) and is not ended by the
-command keeps running; once the `SIGKILL` was sent, the guest stops reading
-the command's output, so such a process holding it no longer keeps the exec
-(and the VM's file operations, which wait for running execs) busy. A
-disconnect or signal before the guest finished booting takes effect once it
-has. The process-group rule and the hang-up before boot need a guest image
-built with this version; older images get `SIGHUP` and `SIGKILL` from the
-daemon, and images older than 0.15.0 cannot be signalled at all: their
-commands only get their stdin closed.
+one that ignores `SIGHUP`, and whatever the command ends itself on `SIGHUP`
+or end of input. An interactive shell (`bash -i`, what `gondolin attach`
+runs) sends `SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the
+commands they started. A process that left the group on its own (`setsid`, a
+daemon, a job of a shell that was killed rather than hung up) and is not
+ended by the command keeps running. With a guest image built with this
+version the exec lasts until the `SIGKILL` while its group has members (a
+member ignoring `SIGHUP` keeps it), and at the `SIGKILL` the guest stops
+reading the command's output, so a process outside the group that holds it
+no longer keeps the exec (and the VM's file operations, which wait for
+running execs) busy. After the command itself has ended, its group is
+signalled only while it is known to be its own: once the guest has seen it
+empty (it checks at the command's end, at each signal and every second
+while the exec lasts) the number may name another group and is never
+signalled again. Older images get `SIGHUP` and `SIGKILL` from the daemon
+too; images older than 0.15.0 cannot be signalled at all: their commands only
+get their stdin closed.
+
+A disconnect or signal before the guest finished booting waits for the
+guest to announce what it supports (`vfs_ready`), with any image, and takes
+effect then; signals sent meanwhile keep their order. A guest that has not
+announced itself 30 s after it started is treated as one that cannot signal
+(with a warning).
 
 A client sends input with `stdin` messages after an `exec` with
 `stdin: true` (larger messages than the session's `maxStdinBytes` are split
 by the session), and signals its command with
 `{ type: "exec_signal", id, signal }` (a Linux signal number from 1 to 64),
-answered by the command's `exec_response`. Errors carry `final`: `true` when
-the error ends the command (its `exec` was refused or failed), `false` for a
-refused control message (an invalid signal or `pty_resize`, `stdin` the
-command does not take or past the session's queue limit), after which the
-command still belongs to its client. A session records what its socket
-supports in its metadata (`features` in `<uuid>.json`: `stdin_ack`,
-`exec_signal`, `final_errors`).
+answered by the command's `exec_response`. Every error about a request (it
+has an `id`) carries `final`: `true` when it ends the request (the `exec`
+was refused or failed, `unknown_id`, a failed snapshot), `false` when the
+command still runs and belongs to its client (a refused control message: an
+invalid signal or `pty_resize`, `stdin` the command does not take or past
+the session's queue limit; and `duplicate_id`, which names the command
+already running). Errors without an `id` concern the connection. A session
+records what its socket supports in its metadata (`features` in
+`<uuid>.json`): `stdin_ack`, `exec_signal`, and `final_errors` when its
+daemon's errors carry `final` (an SDK on an older `gondolind` leaves it out;
+clients then read every error about a running command but the stdin
+advisories as its end, as before).
 
 The registry helpers are exported for programmatic use: `listSessions()`,
 `findSession(idOrPrefix)`, `gcSessions()` and `connectToSession()`; see

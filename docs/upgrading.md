@@ -28,6 +28,28 @@ such a failure is not remembered, so the next start asks again: another
 `vm.start()`, or the next `vm.exec()` of a VM that never ran.
 
 VMs with a network device are not affected.
+### Session Socket Commands End With Their Client
+
+A command started through a session's socket (`gondolin exec --sock`,
+`gondolin attach`, `connectToSession()`) is now hung up when its client goes
+away (stdin closed, `SIGHUP`, `SIGKILL` 1.5 s later), as a terminal's command
+is. Anything that relied on `gondolin exec --sock … &` outliving the CLI must
+keep the client running, or start the work detached inside the guest
+(`setsid`, `nohup` with its output redirected).
+
+Clients of the socket protocol:
+
+- every error about a request carries `final`; only a `final: true` error
+  ends the request (a refused signal, resize or stdin, and `duplicate_id`,
+  leave the command running);
+- the session's metadata lists `features` (`stdin_ack`, `exec_signal`,
+  `final_errors`); without `final_errors` (an older owner or daemon) read
+  errors the old way.
+
+The guarantees that need `sandboxd` (a hung-up exec lasting until its group
+is empty, its pipes closed at the `SIGKILL`, a signal right after the
+command started) come with a guest image built with this version; the
+published image gets them at the next image release (`RELEASING.md`).
 
 ## Upgrading from 0.14
 
