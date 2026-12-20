@@ -328,8 +328,12 @@ without a lock file there is not locked. When the lock cannot be taken for
 another reason (an existing lock file the process may not open, a filesystem
 without `flock`), a writable disk is refused (`… is not used without its
 lock`) and a read-only one is not locked. The lock belongs to the file the
-disk's path names once the lock is taken, and the VM attaches that file (a
-symlink repointed meanwhile is followed, never half).
+disk's path names once the lock is taken, and the VM attaches that file:
+the lock and the attached file are always the same file, also when a
+symlink is repointed meanwhile. A VMM start or a checkpoint that finds
+another file at the disk's path is refused; do not rename or replace a disk
+while a VM uses it (a file moved onto its path just before the VMM opens it
+is not caught).
 
 A checkpoint of a VM on its own disk moves the disk (not a copy) into the
 checkpoint: the file itself, also when the disk was given as a symlink. The
@@ -344,8 +348,11 @@ where, in its message and as `recoveryPath` (`vm.checkpoint()`;
 `recovery_path` in a session socket's `snapshot_failed`). An existing
 checkpoint at the path is replaced only by a complete one, and never a file
 the disk is backed by (a qcow2 disk on a raw backing file): that checkpoint is
-refused before the disk moves. One checkpoint of a VM at a time: another one
-meanwhile is refused.
+refused while the VM still runs. A relative backing file name is written
+absolute before the disk moves, so the checkpoint keeps its backing file
+wherever it is written. One checkpoint of a VM at a time: another one
+meanwhile (or before a failed one's session-socket answer is out) is
+refused.
 
 The disk and every file in its backing chain must exist and be regular
 files when the VM starts. The exception is a block device attached raw

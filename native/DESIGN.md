@@ -152,9 +152,10 @@ grows the overlay before boot; the controller runs `resize2fs` in the guest.
 Checkpoints are the SDK's single-file format (qcow2 + JSON trailer
 `[json][GONDCPT1][u64be length]`, appended by the controller):
 
-- `checkpoint_export { path? }` stops the VM, collapses the disk's backing
-  chain onto the rootfs (a resumed session's disk is an overlay on the
-  checkpoint it was resumed from; safe rebase), then moves the disk to `path`
+- `checkpoint_export { path?, replaces? }` stops the VM, collapses the
+  disk's backing chain onto the rootfs (a resumed session's disk is an
+  overlay on the checkpoint it was resumed from; safe rebase), writes a
+  relative backing name absolute, then moves the disk to `path`
   (local daemons: same filesystem; an atomic rename, across filesystems a
   synced copy next to `path` renamed over it, so `path` may be the
   checkpoint the session was resumed from) or streams it (remote daemons, no
@@ -163,8 +164,26 @@ Checkpoints are the SDK's single-file format (qcow2 + JSON trailer
   rootfs (the controller's disk, an overlay on a standalone checkpoint) is
   collapsed onto its bottom raw file or flattened into a standalone image.
   Other disks are refused with the SDK's messages (snapshot mode, not qcow2,
-  read-only). After an export the session refuses to start the VM again
+  read-only). `replaces` names the file the controller then renames `path`
+  onto (its temporary name beside the target): an export whose `path` or
+  `replaces` is in the chain the collapse keeps is refused before the VM is
+  stopped (it would replace its own backing file), and checked again after
+  the collapse; so is an own disk whose path no longer names the locked
+  file. After an export the session refuses to start the VM again
   (`start`/restart/boot/auto-restart: `invalid_state`) and a second export.
+- **Own disk lock**: a writable own disk (`root_disk` without a mode, not
+  read-only, not snapshot) is locked before anything touches it with
+  `flock(LOCK_EX)` (read-only: `LOCK_SH`) on a file beside it,
+  `.gondolin-disk-<dev>-<ino>.lock` in the directory of its real path, mode
+  0644 (macOS `flock` on the disk itself conflicts with QEMU's own locks).
+  The disk is resolved again on every attempt (ten 10 ms retries while
+  contended), and the lock is kept only when the lock file is still the one
+  there and the disk's path still names the file it is keyed on; the VM is
+  given that file's real path. `DiskLock::check` refuses a VMM start or an
+  export once the path names another file. A disk in a read-only location
+  without a lock file goes unlocked; any other failure to lock refuses a
+  writable disk and leaves a read-only one unlocked. The last holder
+  removes the file.
 - `checkpoint_import { path? }` before `start` with `root_disk.mode =
   "checkpoint"`: a local daemon uses the checkpoint file in place, a remote
   one receives it as `checkpoint_data`. At `start` its backing file is

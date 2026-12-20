@@ -465,8 +465,9 @@ Stopping and exit status:
   then the VM is closed, so what the guest wrote reaches a persistent root
   disk. Exit status 0, or 1 when the flush failed or timed out (10 s). The
   flush is `sync`, then `sync -f /` (the root's own errors, which plain
-  `sync` cannot report); only a `sync` that does not know `-f` falls back to
-  plain `sync`, any other failure counts. A closed stderr (whoever read
+  `sync` cannot report); only a `sync` that does not know `-f` (its error
+  says the option is unrecognized, invalid or unknown, or prints a usage)
+  falls back to plain `sync`, any other failure counts. A closed stderr (whoever read
   `serve`'s messages went away) changes nothing. During a snapshot the
   signal waits for it: its client gets the answer, and the status is the
   snapshot's (a snapshot refused before the VM stopped makes it an ordinary
@@ -486,9 +487,10 @@ Stopping and exit status:
   snapshot's client has the answer, 1 when it failed after the VM stopped
   (also after a signal meanwhile: the export is not cut short). A snapshot
   refused before the VM stopped (a raw or read-only disk, `rootfs.mode
-  memory` on QEMU) leaves `serve` running, and so does a second snapshot
-  while one is being made (refused: `a checkpoint of this vm is already in
-  progress`). A persistent qcow2 `rootDisk` moves into the checkpoint, as
+  memory` on QEMU, a destination the disk is backed by, a disk replaced
+  under its path) leaves `serve` running, and so does a second snapshot
+  while one is being made or a failed one's answer is still on its way
+  (refused: `a checkpoint of this vm is already in progress`). A persistent qcow2 `rootDisk` moves into the checkpoint, as
   with any VM on its own disk
   ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)), the
   file itself also when `rootDisk.path` or the checkpoint path is a symlink
@@ -500,10 +502,13 @@ Stopping and exit status:
   already at the path is replaced only by a complete one, and `gondolin
   snapshot` never takes it for the answer. The checkpoint path may not be a
   file the disk is backed by (a qcow2 disk on a raw backing file): that
-  snapshot is refused before anything moves (`the root disk is backed by
-  …`), the VM having stopped. A snapshot's answer waits at most 10 s for a
-  client that does not read it (behind output it has not read): then it
-  counts as delivered, the connection is dropped and `serve` stops.
+  snapshot is refused while the VM runs (`the root disk is backed by …`). A
+  relative backing file name is written absolute before the disk moves, so
+  the checkpoint keeps its backing file in any directory. A snapshot's
+  answer waits at most 10 s for a client that does not read it (behind
+  output it has not read): then it counts as delivered and the connection
+  is ended (its commands are hung up like any disconnected client's); a
+  written snapshot then stops `serve`.
 - The ready line is the handoff: if it cannot be written (whoever started
   `serve` went away), `serve` stops with status 1 and removes its state file.
 
@@ -534,8 +539,10 @@ directory of its real path, readable by every user), held while the VM runs
 and removed by the last holder, so it holds for every process on the machine
 whatever its cache directory. The lock is taken for the file the path names
 when the lock is obtained (a name repointed while it waited is followed),
-and that very file is what the VM attaches; a VMM start finding another file
-under the locked path fails. A disk in a read-only location (a directory
+and that very file is what the VM attaches; a VMM start or a snapshot
+finding another file under the locked path fails. Do not rename or replace
+a disk while a VM uses it: a file moved onto its path between those checks
+and the VMM opening it is not caught. A disk in a read-only location (a directory
 nobody may write to, a read-only filesystem) where no lock file exists yet is
 not locked; when the lock cannot be taken for another reason (an existing
 lock file this process may not open, a filesystem without `flock`) a writable
@@ -603,7 +610,8 @@ gondolin list [--all]
 By default, only live sessions are shown. `--all` includes non-live entries
 that still remain after cleanup. `gondolin list` runs a best-effort garbage
 collection pass first, removing entries whose owning PID is gone or whose
-socket is no longer connectable.
+socket is no longer connectable (a socket bound in the last 10 s, of a
+session still starting, stays).
 
 Output columns:
 
