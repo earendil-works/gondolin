@@ -49,6 +49,7 @@ import {
   SessionIpcServer,
   gcSessions,
   registerSession,
+  SESSION_FEATURES,
   unregisterSession,
 } from "../session-registry.ts";
 import {
@@ -1482,9 +1483,17 @@ fi
       this.ensureStartupGeneration(startupGeneration);
     }
 
+    // `final_errors` only when the daemon's errors carry `final` (an older
+    // gondolind's do not: clients then keep the old reading)
+    const finalErrors =
+      this.server instanceof NativeSandboxServer &&
+      this.server.hasDaemonFeature("exec.final_errors");
     const { socketPath } = registerSession({
       id: this.id,
       label: this.sessionLabel,
+      features: SESSION_FEATURES.filter(
+        (f) => f !== "final_errors" || finalErrors,
+      ),
     });
 
     let sessionIpc: SessionIpcServer | null = null;
@@ -2150,6 +2159,9 @@ fi
       }
       return;
     }
+    // a refused control message (an invalid resize, say): the command
+    // runs on and its exec_response still comes
+    if (message.final === false) return;
     const session = this.sessions.get(message.id);
     if (session) {
       this.sessions.delete(message.id);

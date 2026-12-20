@@ -30,7 +30,7 @@ gondolin_wire::wire_struct! {
         pub created_at: String as "createdAt",
         pub label: Option<String>,
         /// what the session's socket supports ([`SESSION_FEATURES`]; empty
-        /// before Gondolin 0.16)
+        /// for owners from before this field)
         pub features: Vec<String> = Default::default(),
     }
 }
@@ -373,6 +373,14 @@ fn error_json(code: &str, message: &str, id: Option<u32>) -> Json {
     v
 }
 
+/// An error of this server about request `id`, saying whether it ends that
+/// request (`final`), as the daemon's errors do.
+fn request_error(code: &str, message: &str, id: u32, terminal: bool) -> Json {
+    let mut v = error_json(code, message, Some(id));
+    v.insert("final", terminal);
+    v
+}
+
 /// external → internal and internal → external exec ids
 type IdMap = (HashMap<u32, u32>, HashMap<u32, u32>);
 
@@ -437,14 +445,21 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     continue;
                 };
                 if map.lock().unwrap().0.contains_key(&ext) {
-                    send_json(error_json("duplicate_id", "request id already in use", Some(ext)));
+                    // not final: the id names a command that still runs
+                    send_json(request_error(
+                        "duplicate_id",
+                        "request id already in use",
+                        ext,
+                        false,
+                    ));
                     continue;
                 }
                 let Some(internal) = ids.lock().unwrap().allocate() else {
-                    send_json(error_json(
+                    send_json(request_error(
                         "queue_full",
                         "no available internal request ids",
-                        Some(ext),
+                        ext,
+                        true,
                     ));
                     continue;
                 };
@@ -552,9 +567,25 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
             "stdin" | "pty_resize" | "exec_window" | "exec_signal" => {
                 let internal = ext_id.and_then(|e| map.lock().unwrap().0.get(&e).copied());
                 let (Some(internal), Some(c)) = (internal, client) else {
-                    send_json(error_json("unknown_id", "request id not found", ext_id));
+                    send_json(match ext_id {
+                        Some(ext) => request_error("unknown_id", "request id not found", ext, true),
+                        None => error_json("unknown_id", "request id not found", None),
+                    });
                     continue;
                 };
+                if t == "exec_signal"
+                    && !msg["signal"].as_u64().is_some_and(|s| (1..=64).contains(&s))
+                {
+                    // refused here too (not final): an older daemon would
+                    // answer without `final`, which reads as the command's end
+                    send_json(request_error(
+                        "invalid_request",
+                        "exec_signal requires a signal number between 1 and 64",
+                        ext_id.unwrap_or(0),
+                        false,
+                    ));
+                    continue;
+                }
                 let mut payload = msg.clone();
                 {
                     let obj = &mut payload;
@@ -589,18 +620,20 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                 };
                 let Some(path) = msg["path"].as_str().filter(|p| !p.is_empty()).map(str::to_string)
                 else {
-                    send_json(error_json(
+                    send_json(request_error(
                         "invalid_request",
                         "snapshot requires a non-empty output path",
-                        Some(ext),
+                        ext,
+                        true,
                     ));
                     continue;
                 };
                 let Some(snapshot) = ctx.snapshot.clone() else {
-                    send_json(error_json(
+                    send_json(request_error(
                         "unsupported",
                         "snapshot actions are not supported for this session",
-                        Some(ext),
+                        ext,
+                        true,
                     ));
                     continue;
                 };
@@ -616,7 +649,7 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             ));
                         }
                         Err(e) => {
-                            let v = error_json("snapshot_failed", &e, Some(ext));
+                            let v = request_error("snapshot_failed", &e, ext, true);
                             let _ = out.send((
                                 0,
                                 gondolin_wire::json::to_string(&v).into_bytes(),

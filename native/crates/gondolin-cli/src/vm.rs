@@ -94,15 +94,15 @@ impl Client {
                         ClientEvent::StdinAck { id, bytes } => {
                             route(id, ExecEvent::StdinAck(bytes))
                         }
-                        ClientEvent::Error { id: Some(id), code, message, .. } => {
-                            // advisory stdin errors do not end the exec
-                            let terminal = !matches!(
-                                code.as_str(),
-                                "stdin_backpressure" | "stdin_chunk_too_large"
-                            );
-                            route(id, ExecEvent::Error { code, message });
+                        ClientEvent::Error { id: Some(id), code, message, terminal } => {
+                            // only an error that ends the exec ends it here;
+                            // a refused control message (or an advisory
+                            // stdin error) leaves the command running
                             if terminal {
+                                route(id, ExecEvent::Error { code, message });
                                 execs.lock().unwrap().remove(&id);
+                            } else {
+                                eprintln!("gondolin: exec {id}: {code}: {message}");
                             }
                         }
                         ClientEvent::Error { id: None, code, message, .. } => {

@@ -39,7 +39,7 @@ export type SessionInfo = {
   createdAt: string;
   /** human-readable label */
   label?: string;
-  /** what the session's socket supports (`SESSION_FEATURES`; absent before Gondolin 0.16) */
+  /** what the session's socket supports (`SESSION_FEATURES`; absent for owners before this field) */
   features?: string[];
 };
 
@@ -106,7 +106,12 @@ function isSocketAlive(sockPath: string, timeoutMs = 500): Promise<boolean> {
 }
 
 /** register a live session */
-export function registerSession(options: { id: string; label?: string }): {
+export function registerSession(options: {
+  id: string;
+  label?: string;
+  /** what its socket supports (default: {@link SESSION_FEATURES}) */
+  features?: string[];
+}): {
   socketPath: string;
   metadataPath: string;
 } {
@@ -121,7 +126,7 @@ export function registerSession(options: { id: string; label?: string }): {
     socketPath: sockPath,
     createdAt: new Date().toISOString(),
     label: options.label,
-    features: [...SESSION_FEATURES],
+    features: [...(options.features ?? SESSION_FEATURES)],
   };
 
   fs.writeFileSync(metaPath, `${JSON.stringify(info, null, 2)}\n`);
@@ -300,11 +305,25 @@ function sendJson(
   return sendFramed(socket, 0, Buffer.from(JSON.stringify(message)), onFlushed);
 }
 
+/** A Linux signal number (1 to 64) */
+function isValidSignal(signal: unknown): boolean {
+  return (
+    Number.isInteger(signal) &&
+    (signal as number) >= 1 &&
+    (signal as number) <= 64
+  );
+}
+
+/**
+ * An error of the socket server itself. With an id it says whether it ends
+ * that request (`final`), as the daemon's errors do.
+ */
 function sendError(
   socket: net.Socket,
   code: string,
   message: string,
   id?: number,
+  final?: boolean,
 ): boolean {
   const payload: ErrorMessage = {
     type: "error",
@@ -312,6 +331,7 @@ function sendError(
     message,
     id,
   };
+  if (id !== undefined && final !== undefined) payload.final = final;
   return sendJson(socket, payload);
 }
 
@@ -573,11 +593,13 @@ export class SessionIpcServer {
       }
 
       if (externalToInternal.has(message.id)) {
+        // not final: the id names a command that still runs
         sendError(
           socket,
           "duplicate_id",
           "request id already in use",
           message.id,
+          false,
         );
         return;
       }
@@ -587,7 +609,7 @@ export class SessionIpcServer {
         internalId = this.allocateInternalId();
       } catch (err) {
         const detail = errorMessage(err);
-        sendError(socket, "queue_full", detail, message.id);
+        sendError(socket, "queue_full", detail, message.id, true);
         return;
       }
 
@@ -609,7 +631,7 @@ export class SessionIpcServer {
         internalToExternal.delete(internalId);
         this.releaseInternalId(internalId);
         const detail = errorMessage(err);
-        sendError(socket, "ipc_error", detail, message.id);
+        sendError(socket, "ipc_error", detail, message.id, true);
       }
     };
 
@@ -622,7 +644,25 @@ export class SessionIpcServer {
     ): void => {
       const internalId = externalToInternal.get(message.id);
       if (internalId === undefined) {
-        sendError(socket, "unknown_id", "request id not found", message.id);
+        sendError(
+          socket,
+          "unknown_id",
+          "request id not found",
+          message.id,
+          true,
+        );
+        return;
+      }
+      if (message.type === "exec_signal" && !isValidSignal(message.signal)) {
+        // refused here too (not final): an older daemon would answer
+        // without `final`, which reads as the end of the command
+        sendError(
+          socket,
+          "invalid_request",
+          "exec_signal requires a signal number between 1 and 64",
+          message.id,
+          false,
+        );
         return;
       }
 
@@ -641,7 +681,7 @@ export class SessionIpcServer {
         conn.send({ ...message, id: internalId } as ClientMessage);
       } catch (err) {
         const detail = errorMessage(err);
-        sendError(socket, "ipc_error", detail, message.id);
+        sendError(socket, "ipc_error", detail, message.id, false);
       }
     };
 
@@ -657,6 +697,7 @@ export class SessionIpcServer {
           "invalid_request",
           "snapshot requires a non-empty output path",
           message.id,
+          true,
         );
         return;
       }
@@ -667,6 +708,7 @@ export class SessionIpcServer {
           "unsupported",
           "snapshot actions are not supported for this session",
           message.id,
+          true,
         );
         return;
       }
@@ -698,7 +740,7 @@ export class SessionIpcServer {
         })
         .catch((err) => {
           const detail = errorMessage(err);
-          sendError(socket, "snapshot_failed", detail, message.id);
+          sendError(socket, "snapshot_failed", detail, message.id, true);
         });
     };
 

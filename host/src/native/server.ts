@@ -241,6 +241,13 @@ export class NativeSandboxServer extends EventEmitter {
   }
 
   private resolvedImage: Record<string, unknown> | null = null;
+  /** the daemon's `hello.features` (empty before it started) */
+  private daemonFeatures: string[] = [];
+
+  /** Whether the daemon announced `feature` in its `hello` */
+  hasDaemonFeature(feature: string): boolean {
+    return this.daemonFeatures.includes(feature);
+  }
 
   /** pid of the gondolind daemon */
   getDaemonPid(): number | null {
@@ -311,6 +318,7 @@ export class NativeSandboxServer extends EventEmitter {
     this.installHandlers(transport);
     try {
       const hello = await transport.hello;
+      this.daemonFeatures = Array.isArray(hello.features) ? hello.features : [];
       if (hello.protocol !== 1) {
         throw new Error(
           `unsupported gondolind protocol version ${hello.protocol}`,
