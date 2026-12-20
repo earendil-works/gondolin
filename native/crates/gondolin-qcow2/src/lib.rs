@@ -16,7 +16,9 @@
 //! [`ErrorKind::Unsupported`]: extended L2 entries, external data files,
 //! encryption, unknown incompatible features; writes additionally refuse
 //! internal snapshots and dirty or corrupt images, and compressed clusters
-//! cannot be read (they are never copied or rewritten).
+//! are never copied or rewritten; they are read only through
+//! [`read_at_inflating`], whose caller inflates them (zlib only: this crate
+//! has no decompressor).
 //!
 //! Gondolin's checkpoint files append a JSON trailer after the qcow2 data
 //! (`[json][b"GONDCPT1"][u64be length]`, `host/src/checkpoint.ts`). The
@@ -38,7 +40,7 @@ mod chain;
 pub mod header;
 mod image;
 
-pub use chain::{Layer, read_at, rebase_layers};
+pub use chain::{Layer, read_at, read_at_inflating, rebase_layers};
 pub use header::Header;
 pub use image::{Image, Mapping};
 

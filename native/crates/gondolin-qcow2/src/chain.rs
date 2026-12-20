@@ -36,6 +36,25 @@ impl<S: Storage> Layer<S> {
 /// them (unallocated clusters come from the following layers, everything
 /// past a layer's virtual size reads as zeros).
 pub fn read_at<S: Storage>(layers: &mut [Layer<S>], offset: u64, buf: &mut [u8]) -> Result<()> {
+    read_at_inflating(layers, offset, buf, &mut |_, _| {
+        Err("compressed clusters are not supported".into())
+    })
+}
+
+/// Inflates one compressed cluster: `(compressed, cluster)`, the reason when
+/// it cannot
+pub type Inflate<'a> = dyn FnMut(&[u8], &mut [u8]) -> std::result::Result<(), String> + 'a;
+
+/// [`read_at`], reading compressed clusters too: `inflate(compressed,
+/// cluster)` fills `cluster` (one cluster) from the raw deflate stream
+/// `compressed` (compression type zlib, the default; others are refused).
+/// This crate has no decompressor of its own.
+pub fn read_at_inflating<S: Storage>(
+    layers: &mut [Layer<S>],
+    offset: u64,
+    buf: &mut [u8],
+    inflate: &mut Inflate<'_>,
+) -> Result<()> {
     let Some((first, rest)) = layers.split_first_mut() else {
         buf.fill(0);
         return Ok(());
@@ -60,11 +79,25 @@ pub fn read_at<S: Storage>(layers: &mut [Layer<S>], offset: u64, buf: &mut [u8])
         let (part, beyond) = part.split_at_mut(inside);
         beyond.fill(0);
         match img.map(pos / cs)? {
-            Mapping::Unallocated => read_at(rest, pos, part)?,
+            Mapping::Unallocated => read_at_inflating(rest, pos, part, inflate)?,
             Mapping::Zero => part.fill(0),
             Mapping::Data(host) => img.storage.read_zero_fill(part, host + pos % cs)?,
-            Mapping::Compressed => {
-                return Err(Error::unsupported("compressed clusters are not supported"));
+            Mapping::Compressed { host, size } => {
+                let zlib = img.header.incompatible_features & crate::header::INCOMPAT_COMPRESSION
+                    == 0
+                    || img.header.tail.first() == Some(&0);
+                if !zlib {
+                    return Err(Error::unsupported("compression types other than zlib"));
+                }
+                if size > 2 * cs {
+                    return Err(Error::invalid("compressed cluster larger than two clusters"));
+                }
+                let mut compressed = vec![0u8; size as usize];
+                img.storage.read_zero_fill(&mut compressed, host)?;
+                let mut cluster = vec![0u8; cs as usize];
+                inflate(&compressed, &mut cluster).map_err(Error::unsupported)?;
+                let at = (pos % cs) as usize;
+                part.copy_from_slice(&cluster[at..at + part.len()]);
             }
         }
     }

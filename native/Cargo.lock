@@ -501,6 +501,7 @@ dependencies = [
  "gondolin-virtiofs",
  "gondolin-wire",
  "libc",
+ "miniz_oxide",
  "ring",
  "tokio",
 ]

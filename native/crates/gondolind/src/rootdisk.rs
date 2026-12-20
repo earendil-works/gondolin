@@ -570,12 +570,28 @@ const EXT4_INCOMPAT_RECOVER: u32 = 0x4;
 pub fn ext4_needs_recovery(path: &Path, format: Format) -> Result<bool, String> {
     let mut sb = [0u8; 1024];
     let mut layers = qcow2::open_layers(path, format)?;
-    qcow2::read_at(&mut layers, 1024, &mut sb)
+    qcow2::read_at_inflating(&mut layers, 1024, &mut sb, &mut inflate_cluster)
         .map_err(|e| format!("cannot read the superblock of {}: {e}", path.display()))?;
     Ok(u16::from_le_bytes([sb[0x38], sb[0x39]]) == EXT4_MAGIC
         && u32::from_le_bytes(sb[EXT4_SB_INCOMPAT..EXT4_SB_INCOMPAT + 4].try_into().unwrap())
             & EXT4_INCOMPAT_RECOVER
             != 0)
+}
+
+/// Inflates a qcow2 compressed cluster (a raw deflate stream) into
+/// `cluster`, which it must fill.
+fn inflate_cluster(compressed: &[u8], cluster: &mut [u8]) -> Result<(), String> {
+    let n = miniz_oxide::inflate::decompress_slice_iter_to_slice(
+        cluster,
+        std::iter::once(compressed),
+        false,
+        true,
+    )
+    .map_err(|e| format!("corrupt compressed cluster: {e:?}"))?;
+    if n != cluster.len() {
+        return Err("corrupt compressed cluster: short".into());
+    }
+    Ok(())
 }
 
 /// Guest image feature: its initramfs mounts the root read-only when the
@@ -625,10 +641,11 @@ pub(crate) fn initramfs_has_feature(initrd: &str, feature: &str) -> Result<(), S
 /// written, but the guest's kernel must replay the journal (skipping it shows
 /// stale or inconsistent contents, and krun's kernel cannot mount it at
 /// all). So it is attached below a throwaway writable layer (krun: a qcow2
-/// overlay `dir/name`; QEMU: `snapshot=on`) and the guest mounts its root
+/// overlay `dir/rootfs-view.qcow2`; QEMU: `snapshot=on`) and the guest mounts its root
 /// read-only (`ro` on the kernel command line). A clean disk stays a
 /// read-only device, as before; one whose superblock cannot be read here
-/// becomes a view too (a view is right for a clean disk as well). QEMU's
+/// (a compression type other than zlib) becomes a view too (a view is
+/// right for a clean disk as well). QEMU's
 /// initramfs must know `ro` (an older image would mount the root read-write
 /// over the layer): refused unless the initramfs's manifest says so, except
 /// for a disk only not known to be clean, which then stays a read-only
@@ -1646,37 +1663,59 @@ mod tests {
         prepare_raw(&mut grown, &t.0).unwrap();
     }
 
-    /// A superblock that cannot be read here (a qcow2 with compressed
-    /// clusters, which the VMM reads) is never taken for clean: a view.
+    /// Compressed clusters are read here (zlib): a compressed disk's
+    /// superblock says whether it needs a replay, so on QEMU with an image
+    /// that cannot take a view a dirty one is refused at once (it could
+    /// not boot) and a clean one is a read-only device. One that cannot be
+    /// read here (another compression type) is never taken for clean: a
+    /// view on krun, a read-only device as before on QEMU without a view.
     #[test]
-    fn unreadable_superblocks_become_views() {
-        let t = TempDir::new("unreadable");
-        let raw = t.0.join("box.raw");
-        ext4_disk(&raw, true);
-        let compressed = t.0.join("box.qcow2");
-        let converted = std::process::Command::new("qemu-img")
-            .args(["convert", "-f", "raw", "-O", "qcow2", "-c"])
-            .arg(&raw)
-            .arg(&compressed)
-            .status();
-        if !converted.is_ok_and(|s| s.success()) {
+    fn compressed_superblocks_are_read_unreadable_ones_become_views() {
+        let t = TempDir::new("compressed");
+        let convert = |recover: bool, extra: &[&str], name: &str| -> Option<PathBuf> {
+            let raw = t.0.join(format!("{name}.raw"));
+            ext4_disk(&raw, recover);
+            let out = t.0.join(format!("{name}.qcow2"));
+            let ok = std::process::Command::new("qemu-img")
+                .args(["convert", "-f", "raw", "-O", "qcow2", "-c"])
+                .args(extra)
+                .arg(&raw)
+                .arg(&out)
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then_some(out)
+        };
+        let Some(dirty) = convert(true, &[], "dirty") else {
             eprintln!("skipped: no qemu-img");
             return;
-        }
-        let err = ext4_needs_recovery(&compressed, Format::Qcow2).unwrap_err();
-        assert!(err.contains("superblock"), "{err}");
-        let mut vm = VmConfig {
-            root_disk: Some(RootDisk { read_only: true, ..disk(None, &compressed, "qcow2") }),
-            ..crate::tests::test_vm()
         };
-        assert!(prepare(&mut vm, &t.0, true, None).unwrap().mount_ro);
-        let mut vm = VmConfig {
-            root_disk: Some(RootDisk { read_only: true, ..disk(None, &compressed, "qcow2") }),
+        let clean = convert(false, &[], "clean").unwrap();
+        assert!(ext4_needs_recovery(&dirty, Format::Qcow2).unwrap());
+        assert!(!ext4_needs_recovery(&clean, Format::Qcow2).unwrap());
+        let old_image = |path: &Path| VmConfig {
+            root_disk: Some(RootDisk { read_only: true, ..disk(None, path, "qcow2") }),
             initrd_path: "/nowhere/initramfs.cpio.lz4".into(),
             ..crate::tests::test_vm()
         };
-        // QEMU with an image that cannot take a view: not known to need a
-        // replay, so a read-only device as before this version
+        let err = prepare(&mut old_image(&dirty), &t.0, false, None).unwrap_err();
+        assert!(err.contains("needs its journal replayed") && err.contains("e2fsck"), "{err}");
+        let mut vm = old_image(&clean);
+        assert!(!prepare(&mut vm, &t.0, false, None).unwrap().mount_ro);
+        let d = vm.root_disk.unwrap();
+        assert!(d.read_only && !d.snapshot);
+
+        let Some(zstd) = convert(true, &["-o", "compression_type=zstd"], "zstd") else {
+            eprintln!("skipped: qemu-img without zstd");
+            return;
+        };
+        let err = ext4_needs_recovery(&zstd, Format::Qcow2).unwrap_err();
+        assert!(err.contains("superblock"), "{err}");
+        let mut vm = VmConfig {
+            root_disk: Some(RootDisk { read_only: true, ..disk(None, &zstd, "qcow2") }),
+            ..crate::tests::test_vm()
+        };
+        assert!(prepare(&mut vm, &t.0, true, None).unwrap().mount_ro);
+        let mut vm = old_image(&zstd);
         let p = prepare(&mut vm, &t.0, false, None).unwrap();
         assert!(!p.mount_ro);
         let d = vm.root_disk.unwrap();

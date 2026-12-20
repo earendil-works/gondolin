@@ -22,6 +22,8 @@ bytes.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 libc = "0.2"
 ring = "0.17"
+# qcow2 compressed clusters (already in the binary through gondolin-assets)
+miniz_oxide = "0.9"
 
 [features]
 default = ["djs-hooks"]

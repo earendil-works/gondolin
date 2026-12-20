@@ -37,8 +37,9 @@ pub enum Mapping {
     Zero,
     /// data at this host offset
     Data(u64),
-    /// compressed (not supported for reading)
-    Compressed,
+    /// compressed: `size` bytes at host offset `host` (see
+    /// [`crate::read_at_inflating`])
+    Compressed { host: u64, size: u64 },
 }
 
 impl Mapping {
@@ -306,7 +307,12 @@ impl<S: Storage> Image<S> {
 
     fn decode_l2(&self, entry: u64) -> Result<Mapping> {
         if entry & OFLAG_COMPRESSED != 0 {
-            return Ok(Mapping::Compressed);
+            // bits below `shift`: the host offset; above: 512-byte sectors
+            // after the first (qcow2 spec, "Compressed Clusters Descriptor")
+            let shift = 62 - (self.header.cluster_bits - 8);
+            let host = entry & ((1u64 << shift) - 1);
+            let sectors = ((entry >> shift) & ((1u64 << (self.header.cluster_bits - 8)) - 1)) + 1;
+            return Ok(Mapping::Compressed { host, size: sectors * 512 - (host & 511) });
         }
         if self.header.version >= 3 && entry & OFLAG_ZERO != 0 {
             return Ok(Mapping::Zero);
