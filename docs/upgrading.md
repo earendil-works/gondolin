@@ -53,6 +53,33 @@ The guarantees that need `sandboxd` (a hung-up exec lasting until its group
 is empty, its pipes closed at the `SIGKILL`, a signal right after the
 command started) come with a guest image built with this version; the
 published image gets them at the next image release (`RELEASING.md`).
+### Journaled Root Filesystem
+
+Images built with this version give the root filesystem a journal. A disk
+whose VM was stopped (every `vm.close()`) or killed then needs its journal
+replayed, and a read-only boot of it (`sandbox.rootDiskReadOnly`,
+`rootfs.mode: "readonly"`) attaches it below a throwaway layer on QEMU and
+krun ([Snapshots](./snapshots.md)). Things to check:
+
+- **Keep the SDK and `gondolind` at this version when you use such an image.**
+  0.15.0 and older cannot boot a used journaled disk read-only (the start
+  times out). Once a journaled image is released as `alpine-base:latest`,
+  older packages pick it up by default; if you cannot upgrade them yet, pin
+  the previous image with `GONDOLIN_DEFAULT_IMAGE=alpine-base:0.5.0`.
+- **On QEMU the image must be one built with this version** (manifest
+  feature `root-ro`, checked beside the initramfs; explicit asset paths
+  taken from several images cannot be checked and are refused for such a
+  disk). On Firecracker a read-only disk whose journal needs replaying is
+  refused: replay it offline with `e2fsck -p -E journal_only`.
+- **`sandbox.append` must not ask for `rw`** where gondolind cannot drop it
+  (quoted, or after `--`) when the root disk is read-only: such a start is
+  refused.
+- **Long kernel command lines are refused** instead of being cut: more than
+  2047 bytes (2024 on krun, which appends its own arguments; less on
+  Firecracker on x86_64, which adds one argument per device). Use fewer or
+  shorter tmpfs paths and mounts.
+- **Image builds** with a fixed `rootfs.sizeMb` need at least 48 MiB (the
+  journal takes 16 MiB).
 
 ## Upgrading from 0.14
 

@@ -81,7 +81,10 @@ const vm = await VM.create({
 
 Explicit paths skip the manifest, so the default backend is QEMU (no krun
 assets) and checkpoints need the three files in one directory with its
-`manifest.json`.
+`manifest.json`. A read-only boot on QEMU of a disk whose journal needs
+replaying still reads the `manifest.json` beside the initramfs (it must name
+that initramfs and list `root-ro`), and is refused without one
+([Snapshots](./snapshots.md)).
 
 Without a selector, Gondolin uses, in order:
 

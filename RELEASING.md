@@ -112,6 +112,23 @@ release, with `source_ref: vX.Y.Z` and a new `image_tag`. It updates
 `builtin-image-registry.json` on `main`, both `alpine-base:<tag>` and
 `alpine-base:latest`, which runtime image resolution reads.
 
+Every SDK version reads that file from `main`, and resolves
+`alpine-base:latest` by default, so an image release reaches the users of
+older packages too. Check that the new image works with the packages
+people still run before releasing it:
+
+- **The journaled root filesystem** (first in the release after 0.15.0):
+  release the package first and hold the image release until consumers
+  that boot used disks read-only (`sandbox.rootDiskReadOnly`, `rootfs.mode:
+  "readonly"`, Pi's copy-out of a stopped box) run that package. A 0.15.0
+  SDK or `gondolind` with a journaled image creates disks whose journal
+  needs replaying after every `vm.close()`, and cannot boot them read-only
+  (krun's kernel cannot replay on a read-only device, and an old daemon
+  makes no throwaway layer on QEMU): such boots time out. The package alone
+  is safe with the current image. Mention the pin for those who cannot
+  upgrade (`GONDOLIN_DEFAULT_IMAGE=alpine-base:0.5.0`, see
+  `docs/upgrading.md`) in the release notes.
+
 The image carries the helpers and `/init` of `source_ref`. The workflow:
 - builds the helpers from that source;
 - checks `sandboxfs --virtiofs`;
