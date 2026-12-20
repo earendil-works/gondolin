@@ -625,14 +625,17 @@ EOF on a pipe from the daemon). `configure` carries:
   sockets of the runner. For a VM without a network device the daemon
   refuses runners that lack the `no-tsi` capability (`--capabilities`, probed
   in a process group of its own, 5 s for its exit and output; status 0 is an
-  answer, status 1 with a usage line an old runner without capabilities,
-  anything else, a timeout or an incompletely read answer refuses or counts
-  for this start only, never cached; one probe per start) and starts the
-  runner with `--config-no-tsi <path>`, an argument older runners reject, so
-  a runner swapped after the probe cannot boot it with TSI either. The VMM
-  binary's `--version` check before it (daemon and SDK alike) gets 10 s: it
-  only has to print a line, the probe 5 s on top of it, so a stuck runner is
-  refused within 15 s. `hello.features` lists `krun.no_tsi`, and the TS
+  answer, status 1 with stderr starting with the old usage line an old
+  runner without capabilities, anything else, a timeout or an incompletely
+  read answer (stdout or stderr still held, or past its limit) refuses or
+  counts for this start only, never cached; one probe per start) and starts
+  the runner with `--config-no-tsi <path>`, an argument older runners
+  reject, so a runner swapped after the probe cannot boot it with TSI
+  either. The VMM binary's `--version` check before it gets 10 s in the
+  daemon (krun and QEMU; Firecracker's is not bounded) and again in a local
+  SDK, which runs its own first: the daemon refuses a stuck runner within
+  15 s, a local SDK start within about 25 s (start timeouts aside). A close
+  or start timeout during the SDK's check ends it and starts no daemon. `hello.features` lists `krun.no_tsi`, and the TS
   controller refuses a krun VM without a network on a daemon that lacks it
   (a remote daemon older than the SDK would boot it with TSI).
 - Paths or selector: `vm.image` (`name:tag`, build id, directory; empty string
