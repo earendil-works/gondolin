@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -330,9 +331,24 @@ test("journaled root (qemu): an image whose initramfs does not know ro gets no r
   t.after(() => fs.rmSync(old, { recursive: true, force: true }));
   fs.copyFileSync(assets.kernelPath, path.join(old, "vmlinuz-virt"));
   fs.copyFileSync(assets.initrdPath, path.join(old, "initramfs.cpio.lz4"));
+  // complete, naming the initramfs with its checksum, but no root-ro
   fs.writeFileSync(
     path.join(old, "manifest.json"),
-    JSON.stringify({ features: ["vsock"] }),
+    JSON.stringify({
+      features: ["vsock"],
+      assets: {
+        kernel: "vmlinuz-virt",
+        initramfs: "initramfs.cpio.lz4",
+        rootfs: "rootfs.ext4",
+      },
+      checksums: {
+        kernel: "",
+        initramfs: createHash("sha256")
+          .update(fs.readFileSync(path.join(old, "initramfs.cpio.lz4")))
+          .digest("hex"),
+        rootfs: "",
+      },
+    }),
   );
   vm = await VM.create({
     startTimeoutMs: 15000,
@@ -442,6 +458,18 @@ test("journaled root (qemu): the manifest beside the initramfs decides, not the 
   } finally {
     await vm.close().catch(() => {});
   }
+  // a manifest without the initramfs's checksum is no evidence
+  const { checksums: _ignored, ...withoutSums } = manifest;
+  fs.writeFileSync(
+    path.join(initrdDir, "manifest.json"),
+    JSON.stringify(withoutSums),
+  );
+  vm = await boot(path.join(initrdDir, "initramfs.cpio.lz4"));
+  try {
+    await assert.rejects(vm.exec("true").result, /has no initramfs checksum/);
+  } finally {
+    await vm.close().catch(() => {});
+  }
   // the image's own initramfs (its manifest beside it): a view
   vm = await boot(assets.initrdPath);
   try {
@@ -468,13 +496,22 @@ for (const backend of backends) {
       backend === "krun"
         ? "console=hvc0 root=/dev/vda rootfstype=ext4 rw init=/init"
         : `${console} initramfs_async=1`;
-    for (const append of [`${base} -- log rw`, `${base} "rw"`]) {
+    for (const append of [
+      `${base} -- log rw`,
+      `${base} "rw"`,
+      // a quoted value holding " -- " is no separator
+      `${base} x="a -- b" "rw"`,
+      `${base} gondolin.overlay`,
+    ]) {
       const vm = await VM.create({
         startTimeoutMs: 20000,
         sandbox: { ...sandbox(backend, disk, true), append },
       });
       try {
-        await assert.rejects(vm.exec("true").result, /asks for rw/);
+        await assert.rejects(
+          vm.exec("true").result,
+          /asks for (rw|gondolin\.overlay)/,
+        );
       } finally {
         await vm.close().catch(() => {});
       }
@@ -522,3 +559,59 @@ for (const backend of backends) {
     }
   });
 }
+
+test("journaled root (qemu): a clean compressed disk boots read-only with an image that cannot take a view", {
+  timeout,
+}, async (t) => {
+  const skip = await skipReason("qemu", false);
+  if (skip) return t.skip(skip);
+  try {
+    execFileSync("qemu-img", ["--version"], { stdio: "ignore" });
+  } catch {
+    return t.skip("qemu-img unavailable");
+  }
+  const assets = await ensureGuestAssets();
+  const disk = await freshDisk(t);
+  const compressed = path.join(path.dirname(disk), "clean.qcow2");
+  execFileSync("qemu-img", [
+    "convert",
+    "-f",
+    "raw",
+    "-O",
+    "qcow2",
+    "-c",
+    disk,
+    compressed,
+  ]);
+  // the image's kernel and initramfs with a manifest without root-ro (an
+  // image built before read-only views)
+  const old = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-old-image-"));
+  t.after(() => fs.rmSync(old, { recursive: true, force: true }));
+  fs.copyFileSync(assets.kernelPath, path.join(old, "vmlinuz-virt"));
+  fs.copyFileSync(assets.initrdPath, path.join(old, "initramfs.cpio.lz4"));
+  fs.writeFileSync(
+    path.join(old, "manifest.json"),
+    JSON.stringify({ features: ["vsock"] }),
+  );
+  const vm = await VM.create({
+    startTimeoutMs: 30000,
+    sandbox: {
+      ...sandbox("qemu", compressed, true),
+      rootDiskFormat: "qcow2",
+      imagePath: {
+        kernelPath: path.join(old, "vmlinuz-virt"),
+        initrdPath: path.join(old, "initramfs.cpio.lz4"),
+        rootfsPath: assets.rootfsPath,
+      },
+    },
+  });
+  try {
+    const out = await sh(
+      vm,
+      "cat /sys/block/vda/ro; touch /x 2>/dev/null && echo writable || echo read-only",
+    );
+    assert.equal(out.trim(), "1\nread-only");
+  } finally {
+    await vm.close();
+  }
+});
