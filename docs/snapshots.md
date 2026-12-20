@@ -319,18 +319,28 @@ directory) fails to start with `root disk … is in use by another VM`. VMs
 that attach it read-only share it, but not with a writer. The daemon holds an
 advisory lock (`flock`) on a file next to the disk for this
 (`.gondolin-disk-<device>-<inode>.lock` in the directory of the disk's real
-path; the last holder removes it), so the check covers the SDK and both CLIs
-of every user on the machine whatever their cache directory, not other
-machines sharing the file. Not the disk itself: on macOS `flock` and QEMU's
-own image locks exclude each other. A disk in a directory where the lock file
-cannot be created, or on a filesystem without `flock`, is not locked.
+path, readable by every user; the last holder removes it), so the check
+covers the SDK and both CLIs of every user on the machine whatever their
+cache directory, not other machines sharing the file. Not the disk itself: on
+macOS `flock` and QEMU's own image locks exclude each other. A disk in a
+read-only location (a directory nobody may write to, a read-only filesystem)
+without a lock file there is not locked. When the lock cannot be taken for
+another reason (an existing lock file the process may not open, a filesystem
+without `flock`), a writable disk is refused (`… is not used without its
+lock`) and a read-only one is not locked.
 
 A checkpoint of a VM on its own disk moves the disk (not a copy) into the
-checkpoint. The guest's filesystems are flushed first (independent of the
-VM's `env`); when that fails the checkpoint fails and nothing changes. When
-the export fails after the disk moved, or its answer is lost, the error says
-where the disk was left (next to the checkpoint path); an existing checkpoint
-at the path is replaced only by a complete one.
+checkpoint: the file itself, also when the disk was given as a symlink. The
+guest's filesystems are flushed first (`sync`, then `sync -f /` where it
+knows `-f`, independent of the VM's `env`, at most 10 s); when that fails the
+checkpoint fails and nothing changes. When the export fails after the disk
+moved, or its answer is lost, the disk is left next to the checkpoint path as
+`.<checkpoint name>.partial-<pid>-<random>` (each attempt its own name; no
+later attempt replaces it): the error says where, in its message and as
+`recoveryPath` (`vm.checkpoint()`; `recovery_path` in a session socket's
+`snapshot_failed`). An existing checkpoint at the path is replaced only by a
+complete one. One checkpoint of a VM at a time: another one meanwhile is
+refused.
 
 The disk and every file in its backing chain must exist and be regular
 files when the VM starts. The exception is a block device attached raw

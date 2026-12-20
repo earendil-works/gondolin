@@ -460,20 +460,30 @@ Stopping and exit status:
   then the VM is closed, so what the guest wrote reaches a persistent root
   disk. Exit status 0, or 1 when the flush failed or timed out (10 s). A
   closed stderr (whoever read `serve`'s messages went away) changes nothing.
+  During a snapshot the signal waits for it: its client gets the answer, and
+  the status is the snapshot's (a snapshot refused before the VM stopped
+  makes it an ordinary stop).
 - `SIGHUP` (a terminal or parent going away) is ignored.
-- The VM stopping by itself (also before the ready line): status 1, with the
-  reason (`VM exited with signal SIGKILL`).
+- The VM stopping by itself (also before the ready line, or before
+  `--detach` returned): status 1, with the reason (`VM exited with signal
+  SIGKILL`), and no ready line for a VM known to have stopped.
 - `gondolin snapshot` of the session flushes the guest's filesystems (the
   snapshot fails, and nothing changes, when that fails), then stops the VM
   and writes the checkpoint. `serve` exits 0 once it is written and the
   snapshot's client has the answer, 1 when it failed after the VM stopped
   (also after a signal meanwhile: the export is not cut short). A snapshot
   refused before the VM stopped (a raw or read-only disk, `rootfs.mode
-  memory` on QEMU) leaves `serve` running. A persistent qcow2 `rootDisk`
-  moves into the checkpoint, as with any VM on its own disk
-  ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)); when
-  the export fails, or its answer is lost, after the disk moved, the disk is
-  left next to the checkpoint path and the error says where. A checkpoint
+  memory` on QEMU) leaves `serve` running, and so does a second snapshot
+  while one is being made (refused: `a checkpoint of this vm is already in
+  progress`). A persistent qcow2 `rootDisk` moves into the checkpoint, as
+  with any VM on its own disk
+  ([Using Your Own Root Disk](./snapshots.md#using-your-own-root-disk)), the
+  file itself also when `rootDisk.path` or the checkpoint path is a symlink
+  to it. When the export fails, or its answer is lost, after the disk moved,
+  the disk is left next to the checkpoint path as
+  `.<checkpoint name>.partial-<pid>-<random>`, a name of that attempt's own
+  that no later attempt reuses; the error says where, and the socket's
+  `snapshot_failed` error carries it as `recovery_path`. A checkpoint
   already at the path is replaced only by a complete one, and `gondolin
   snapshot` never takes it for the answer.
 - The ready line is the handoff: if it cannot be written (whoever started
@@ -502,10 +512,13 @@ A writable `rootDisk` is used by one VM at a time: a second `serve` (or any
 VM) on the same disk fails with `root disk … is in use by another VM`; VMs
 attaching it read-only can share it, but not with a writer. The lock is a
 file next to the disk (`.gondolin-disk-<device>-<inode>.lock` in the
-directory of its real path), held while the VM runs and removed by the last
-holder, so it holds for every process on the machine whatever its cache
-directory. A disk in a directory where that file cannot be created, or on a
-filesystem without `flock`, is not locked.
+directory of its real path, readable by every user), held while the VM runs
+and removed by the last holder, so it holds for every process on the machine
+whatever its cache directory. A disk in a read-only location (a directory
+nobody may write to, a read-only filesystem) where no lock file exists yet is
+not locked; when the lock cannot be taken for another reason (an existing
+lock file this process may not open, a filesystem without `flock`) a writable
+disk is refused and a read-only one is not locked.
 
 Configuration (every key is optional; unknown keys are refused):
 
@@ -548,7 +561,7 @@ Configuration (every key is optional; unknown keys are refused):
 | `network.secrets` | per secret: `hosts` and exactly one of `value`, `fromEnv` (a variable of `serve`'s environment) and `fromFile` |
 | `network.secretMarkerEnv`, `dns`, `dnsTrustedServers`, `disableWebSockets` | as `--secret-marker-env`, `--dns` (`synthetic`, `trusted` or `open`), `--dns-trusted-server` (IPv4 addresses) and `--disable-websockets` |
 | `env` | default environment of every command, also those run through the session socket (`["KEY=VALUE"]` or an object) |
-| `tmpfs` | the guest's tmpfs mounts, replacing the image's set (`VMOptions.tmpfs`; [Guest tmpfs Mounts](./vfs.md#guest-tmpfs-mounts)): `{ "/path": { "size": "512m", "mode": "1777" } }`; `{}`: none. Without it `/root`, `/tmp`, `/var/tmp`, `/var/cache` and `/var/log` are tmpfs, so what is written there is not on the root disk and is gone at the next start |
+| `tmpfs` | the guest's tmpfs mounts, replacing the built-in set (`VMOptions.tmpfs`, `DEFAULT_GUEST_TMPFS`; [Guest tmpfs Mounts](./vfs.md#guest-tmpfs-mounts)): `{ "/path": { "size": "512m", "mode": "1777" } }`; `{}`: none. Without it `/root`, `/tmp`, `/var/tmp`, `/var/cache` and `/var/log` are tmpfs, so what is written there is not on the root disk and is gone at the next start |
 | `label` | the label `gondolin list` shows (default: the command line) |
 
 A supervisor starts a box with `gondolin serve --detach --state-file

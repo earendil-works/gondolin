@@ -149,7 +149,7 @@ daemon. By default it starts the local `gondolind` binary; see
 | `vm.enableIngress(options?)` | Start the host ingress gateway; returns `IngressAccess` ([Ingress](./ingress.md)) |
 | `vm.getIngressRoutes()` | Current ingress routes (from `/etc/gondolin/listeners`) |
 | `vm.setIngressRoutes(routes)` | Replace the ingress routes |
-| `vm.checkpoint(path)` | Stop the VM and write a disk checkpoint to the absolute `path`; returns a `VmCheckpoint` ([Persistence and Snapshots](./snapshots.md)) |
+| `vm.checkpoint(path)` | Stop the VM and write a disk checkpoint to the absolute `path`; returns a `VmCheckpoint` ([Persistence and Snapshots](./snapshots.md)). One at a time. When an export of the VM's own disk fails after the disk moved, the error (`CheckpointError`) carries where it was left as `recoveryPath` |
 | `vm.getHostPid()` | Host PID of the QEMU / krun runner process, or `null` ([Running Commands](./exec.md#host-process-id)) |
 | `vm.onStop(listener)` | Call `listener({ reason, code, signal, checkpoint })` once for each stop `close()` did not cause: the guest powered off, the VMM exited or was killed, a checkpoint stopped it, or its daemon (also a remote one) went away while it ran. `reason` reads like `VM exited with signal SIGKILL`; `code` and `signal` are the VMM's exit status and signal name, or `null`; `checkpoint` is the checkpoint the stop is part of (settles once it is written or failed and a snapshot request from the session socket was answered), else `null`. Subscribe before `start()` to see a stop during the start. Returns a function that removes the listener |
 | `vm.setDebugLog(callback)` | Replace the debug log sink (`null` disables); only has an effect when debugging was enabled at creation ([Debugging](./debug.md)) |
