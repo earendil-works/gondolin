@@ -348,7 +348,10 @@ where, in its message and as `recoveryPath` (`vm.checkpoint()`;
 `recovery_path` in a session socket's `snapshot_failed`). An existing
 checkpoint at the path is replaced only by a complete one, and never a file
 the disk is backed by (a qcow2 disk on a raw backing file): that checkpoint is
-refused while the VM still runs. A relative backing file name is written
+refused while the VM still runs, also through a directory that does not
+exist yet and back (`new/../raw`); so is the root disk of another running VM
+(its lock is held; this is a check, not a reservation: a VM that takes the
+file afterwards is not caught). A relative backing file name is written
 absolute before the disk moves, so the checkpoint keeps its backing file
 wherever it is written. One checkpoint of a VM at a time: another one
 meanwhile (or before a failed one's session-socket answer is out) is

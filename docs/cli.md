@@ -502,13 +502,16 @@ Stopping and exit status:
   already at the path is replaced only by a complete one, and `gondolin
   snapshot` never takes it for the answer. The checkpoint path may not be a
   file the disk is backed by (a qcow2 disk on a raw backing file): that
-  snapshot is refused while the VM runs (`the root disk is backed by …`). A
+  snapshot is refused while the VM runs (`the root disk is backed by …`),
+  also when the path goes through a directory that does not exist yet and
+  back (`new/../raw`), and so is the root disk of another running VM (its
+  lock is held; a VM that takes the file after the check is not caught). A
   relative backing file name is written absolute before the disk moves, so
   the checkpoint keeps its backing file in any directory. A snapshot's
   answer waits at most 10 s for a client that does not read it (behind
-  output it has not read): then it counts as delivered and the connection
-  is ended (its commands are hung up like any disconnected client's); a
-  written snapshot then stops `serve`.
+  output it has not read), also a refusal's: then it counts as delivered and
+  the connection is ended (its commands are hung up like any disconnected
+  client's); a written snapshot then stops `serve`.
 - The ready line is the handoff: if it cannot be written (whoever started
   `serve` went away), `serve` stops with status 1 and removes its state file.
 

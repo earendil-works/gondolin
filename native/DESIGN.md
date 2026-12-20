@@ -168,8 +168,10 @@ Checkpoints are the SDK's single-file format (qcow2 + JSON trailer
   onto (its temporary name beside the target): an export whose `path` or
   `replaces` is in the chain the collapse keeps is refused before the VM is
   stopped (it would replace its own backing file), and checked again after
-  the collapse; so is an own disk whose path no longer names the locked
-  file. After an export the session refuses to start the VM again
+  the collapse (the destination's directory is made first, so a path
+  through it resolves); so is an own disk whose path no longer names the
+  locked file, and a destination that is another running VM's disk (its
+  lock file is held). After an export the session refuses to start the VM again
   (`start`/restart/boot/auto-restart: `invalid_state`) and a second export.
 - **Own disk lock**: a writable own disk (`root_disk` without a mode, not
   read-only, not snapshot) is locked before anything touches it with
