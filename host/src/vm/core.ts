@@ -277,6 +277,8 @@ export class VM {
   private readonly fuseBinds: string[];
   private readonly shortcutBindMounts: string[];
   private bootSent = false;
+  /** `boot` was sent once (a stopped VM then needs an explicit restart without autoRestart, whatever connection it has) */
+  private bootedOnce = false;
   private vfsReadyPromise: Promise<void> | null = null;
   private rootfsGuestResizePending = false;
   private rootfsGuestResizeDone = false;
@@ -1308,7 +1310,13 @@ fi
     // only the selected backend's binary is needed (QEMU only for vmm=qemu)
     const vmmPath = server.getVmmPath();
     try {
-      await checkVmmVersion(vmmPath, VMM_VERSION_TIMEOUT_MS);
+      const abort = new AbortController();
+      this.vmmCheckAbort = abort;
+      try {
+        await checkVmmVersion(vmmPath, VMM_VERSION_TIMEOUT_MS, abort.signal);
+      } finally {
+        if (this.vmmCheckAbort === abort) this.vmmCheckAbort = null;
+      }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT" && server.getVmmBackend() === "qemu") {
@@ -1341,8 +1349,14 @@ fi
       return null;
     }
     this.startupGeneration += 1;
+    // a cancelled start's `--version` check ends with it
+    this.vmmCheckAbort?.abort();
+    this.vmmCheckAbort = null;
     return this.startupGeneration;
   }
+
+  /** cancels the running `--version` check of the VMM binary */
+  private vmmCheckAbort: AbortController | null = null;
 
   private ensureStartupGeneration(expectedGeneration: number) {
     if (this.startupGeneration === expectedGeneration) return;
@@ -1369,6 +1383,8 @@ fi
       async () => {
         this.ensureStartupGeneration(startupGeneration);
         await this.ensureVmmAvailable();
+        // closed or timed out meanwhile: start no daemon for it
+        this.ensureStartupGeneration(startupGeneration);
 
         if (this.server) {
           await this.server.start();
@@ -1813,6 +1829,7 @@ fi
   private ensureBoot() {
     if (this.bootSent) return;
     this.bootSent = true;
+    this.bootedOnce = true;
     this.state = "unknown";
     this.initStatusPromise();
     this.sendJson({
@@ -1834,7 +1851,7 @@ fi
     // - with `autoRestart: false` on an implicit start (e.g. `vm.exec()`),
     //   fail immediately instead of silently rebooting or waiting out the
     //   start timeout.
-    if (state === "stopped" && this.bootSent) {
+    if (state === "stopped" && (this.bootSent || this.bootedOnce)) {
       if (!explicit && !this.autoRestart) {
         throw new Error("sandbox is stopped");
       }
@@ -2372,13 +2389,14 @@ const VMM_VERSION_TIMEOUT_MS = 10_000;
 export function checkVmmVersion(
   vmmPath: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(vmmPath, ["--version"], {
       stdio: "ignore",
       detached: true,
     });
-    const timer = setTimeout(() => {
+    const killGroup = () => {
       // not reaped yet (Node sets these when it reaps the child)
       if (child.exitCode === null && child.signalCode === null) {
         try {
@@ -2387,12 +2405,25 @@ export function checkVmmVersion(
           // gone meanwhile
         }
       }
+    };
+    const timer = setTimeout(() => {
+      killGroup();
       reject(
         new Error(
           `${vmmPath} --version did not answer within ${timeoutMs / 1000}s`,
         ),
       );
     }, timeoutMs);
+    // the start it belongs to was cancelled (close, start timeout)
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        killGroup();
+        reject(new Error("vm startup was cancelled"));
+      },
+      { once: true },
+    );
     child.once("error", (err) => {
       clearTimeout(timer);
       reject(err);
