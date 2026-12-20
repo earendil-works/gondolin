@@ -340,25 +340,33 @@ for (const ownerName of ownerNames) {
     // only the SDK owner can show the exec ended: file operations wait for
     // every running exec
     if (!o.readFile) return t.skip("the static owner has no file operations");
-    const c = await connect(o.socketPath);
-    // nobody grants credit: the writer blocks once its window is used up,
-    // and it ignores the hang-up
-    c.send({
-      type: "exec",
-      id: 50,
-      cmd: "/bin/sh",
-      argv: ["-c", "trap '' HUP; exec yes"],
-      stdout_window: 65536,
-    });
-    for (let i = 0; i < 100 && c.output().length < 65536; i++) {
-      await new Promise((r) => setTimeout(r, 20));
+    // nobody grants credit: the writer blocks once its window is used up;
+    // it ignores the hang-up (killed after the grace, output still in the
+    // pipe), or dies of it with a one-byte window. Also on images whose
+    // sandboxd cannot close the pipes at the SIGKILL (the published image
+    // until an image release): the daemon then drains a bounded tail.
+    for (const [script, window] of [
+      ["trap '' HUP; exec yes", 65536],
+      ["exec yes", 1],
+    ] as const) {
+      const c = await connect(o.socketPath);
+      c.send({
+        type: "exec",
+        id: 50,
+        cmd: "/bin/sh",
+        argv: ["-c", script],
+        stdout_window: window,
+      });
+      for (let i = 0; i < 100 && c.output().length < window; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      c.close();
+      const text = await Promise.race([
+        o.readFile("/etc/hostname"),
+        new Promise<string>((r) => setTimeout(() => r("timed out"), 6000)),
+      ]);
+      assert.notEqual(text, "timed out", `${script}: the exec never ended`);
     }
-    c.close();
-    const text = await Promise.race([
-      o.readFile("/etc/hostname"),
-      new Promise<string>((r) => setTimeout(() => r("timed out"), 5000)),
-    ]);
-    assert.notEqual(text, "timed out", "the exec never ended");
   });
 
   test(`${label}: refused control messages leave the command to its client`, {
@@ -575,14 +583,18 @@ for (const vmm of ["krun", "qemu"] as const) {
     const reason = await needsHangupImage();
     if (reason) return t.skip(reason);
     // no VFS: start() does not wait for the guest to speak
-    let vm: VM;
-    try {
-      vm = await VM.create({ vfs: null, sandbox: { vmm } });
-      await vm.start();
-    } catch (err) {
-      return t.skip(`${vmm} unavailable: ${(err as Error).message}`);
+    const vm = await VM.create({ vfs: null, sandbox: { vmm } }).catch(
+      (err: Error) => err,
+    );
+    if (vm instanceof Error) {
+      return t.skip(`${vmm} unavailable: ${vm.message}`);
     }
     try {
+      try {
+        await vm.start();
+      } catch (err) {
+        return t.skip(`${vmm} unavailable: ${(err as Error).message}`);
+      }
       const { socketPath } = (await findSession(vm.id))!;
       const a = await connect(socketPath);
       a.send({ type: "exec", id: 1, cmd: "sleep", argv: ["313"], stdin: true });
@@ -590,9 +602,16 @@ for (const vmm of ["krun", "qemu"] as const) {
       const b = await connect(socketPath);
       b.send({ type: "exec", id: 2, cmd: "sleep", argv: ["314"] });
       b.send({ type: "exec_signal", id: 2, signal: 9 });
+      // two signals before the guest spoke: both go, in order
+      const c = await connect(socketPath);
+      c.send({ type: "exec", id: 3, cmd: "sleep", argv: ["315"] });
+      c.send({ type: "exec_signal", id: 3, signal: 9 });
+      c.send({ type: "exec_signal", id: 3, signal: 18 });
       assert.equal((await b.waitResponse(2, 15000))?.signal, 9);
+      assert.equal((await c.waitResponse(3, 15000))?.signal, 9);
       b.close();
-      assert.equal(await waitForCount(socketPath, "^sleep 31[34]", 0), 0);
+      c.close();
+      assert.equal(await waitForCount(socketPath, "^sleep 31[345]", 0), 0);
     } finally {
       await vm.close();
     }
@@ -640,6 +659,157 @@ test("session socket (sdk owner): stdin beyond the queue limit is refused withou
     // still its client's: a signal reaches it
     c.send({ type: "exec_signal", id: 1, signal: 9 });
     assert.equal((await c.waitResponse(1))?.signal, 9);
+  } finally {
+    c.close();
+  }
+});
+
+test("session socket (sdk owner): a zombie left in the hung-up command's group does not keep it", {
+  skip,
+  timeout,
+}, async (t) => {
+  const reason = await needsHangupImage();
+  if (reason) return t.skip(reason);
+  const o = await owner("sdk");
+  const c = await connect(o.socketPath);
+  // the background sleep stays in the group and dies; its parent left the
+  // group (setsid without fork) and never waits: a zombie in the group
+  c.send({
+    type: "exec",
+    id: 95,
+    cmd: "/bin/sh",
+    argv: [
+      "-c",
+      "(sleep 0.2 & exec setsid sleep 1001 </dev/null >/dev/null 2>&1) & wait",
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  c.close();
+  try {
+    const text = await Promise.race([
+      o.readFile!("/etc/hostname"),
+      new Promise<string>((r) => setTimeout(() => r("timed out"), 6000)),
+    ]);
+    assert.notEqual(text, "timed out", "the exec still blocks file operations");
+  } finally {
+    await run(o.socketPath, "pkill -x -f 'sleep 1001' || true");
+  }
+});
+
+/**
+ * A command's process group is never signalled once its number may name
+ * another group: sandboxd keeps an exited command as a zombie until its exec
+ * ends, so the number stays reserved, and a later command cannot get it (the
+ * kernel is pushed to hand it out next with `ns_last_pid`; QEMU's kernel has
+ * it, krun's does not). A hung-up command whose shell ended (its output held
+ * by a process outside its group) then signals nothing else.
+ */
+test("session socket (sdk owner, qemu): a hung-up command's group number is never handed to another command", {
+  skip,
+  timeout,
+}, async (t) => {
+  const reason = await needsHangupImage();
+  if (reason) return t.skip(reason);
+  const vm = await VM.create({ sandbox: { vmm: "qemu" } });
+  t.after(() => vm.close());
+  try {
+    await vm.start();
+  } catch (err) {
+    return t.skip(`qemu unavailable: ${(err as Error).message}`);
+  }
+  const { socketPath } = (await findSession(vm.id))!;
+  const has = await vm.exec([
+    "/bin/sh",
+    "-c",
+    "test -w /proc/sys/kernel/ns_last_pid",
+  ]);
+  if (has.exitCode !== 0) return t.skip("the guest kernel has no ns_last_pid");
+  // A: its shell ends at once, a process outside its group keeps its
+  // output open (the exec lasts, its group is empty)
+  const a = await connect(socketPath);
+  a.send({
+    type: "exec",
+    id: 1,
+    cmd: "/bin/sh",
+    argv: ["-c", "echo $$; setsid sleep 600 & exit 0"],
+  });
+  for (let i = 0; i < 100 && !a.output().trim(); i++) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const pgid = Number(a.output().trim().split("\n")[0]);
+  await new Promise((r) => setTimeout(r, 300));
+  // ask the kernel for A's number next
+  await vm.exec([
+    "/bin/sh",
+    "-c",
+    `echo ${pgid - 1} > /proc/sys/kernel/ns_last_pid`,
+  ]);
+  const b = await connect(socketPath);
+  try {
+    b.send({
+      type: "exec",
+      id: 2,
+      cmd: "/bin/sh",
+      argv: ["-c", "echo $$; exec sleep 30"],
+    });
+    for (let i = 0; i < 100 && !b.output().trim(); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.notEqual(
+      Number(b.output().trim()),
+      pgid,
+      "A's number was handed out while its exec lasted",
+    );
+    // A goes away: its hang-up and SIGKILL reach nothing of B
+    a.close();
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.equal(await b.waitResponse(2, 10), null, "B was signalled");
+    b.send({ type: "exec_signal", id: 2, signal: 15 });
+    assert.equal((await b.waitResponse(2))?.signal, 15);
+  } finally {
+    a.close();
+    b.close();
+    await run(socketPath, "pkill -x -f 'sleep 600' || true");
+  }
+});
+
+/**
+ * An SDK on a daemon older than its errors' `final` (an overridden or
+ * remote gondolind): its sessions do not claim `final_errors`, and an
+ * invalid signal is still refused without losing the command.
+ * `GONDOLIN_TEST_OLD_NATIVE_COMMAND`: the older daemon's command line.
+ */
+test("session socket (sdk owner, older daemon): no false final_errors, invalid signals still refused", {
+  skip: !process.env.GONDOLIN_TEST_OLD_NATIVE_COMMAND
+    ? "set GONDOLIN_TEST_OLD_NATIVE_COMMAND to an older gondolind's command line"
+    : skip,
+  timeout,
+}, async (t) => {
+  const command = process.env.GONDOLIN_TEST_OLD_NATIVE_COMMAND!.split(" ");
+  const vm = await VM.create({
+    native: { command, remote: true, image: "alpine-base:latest" },
+    // the older daemon finds no krun runner of this checkout
+    sandbox: { vmm: "qemu" },
+  });
+  t.after(() => vm.close());
+  await vm.start();
+  const session = (await findSession(vm.id))!;
+  assert.ok(
+    !session.features?.includes("final_errors"),
+    JSON.stringify(session.features),
+  );
+  const c = await connect(session.socketPath);
+  try {
+    c.send({ type: "exec", id: 7, cmd: "sleep", argv: ["30"] });
+    await new Promise((r) => setTimeout(r, 300));
+    c.send({ type: "exec_signal", id: 7, signal: 99 });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(
+      c.errors.map((e) => [e.code, (e as { final?: boolean }).final]),
+      [["invalid_request", false]],
+    );
+    c.send({ type: "exec_signal", id: 7, signal: 9 });
+    assert.equal((await c.waitResponse(7))?.signal, 9);
   } finally {
     c.close();
   }
