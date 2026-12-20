@@ -66,17 +66,27 @@ krun ([Snapshots](./snapshots.md)). Things to check:
   times out). Once a journaled image is released as `alpine-base:latest`,
   older packages pick it up by default; if you cannot upgrade them yet, pin
   the previous image with `GONDOLIN_DEFAULT_IMAGE=alpine-base:0.5.0`.
-- **On QEMU the image must be one built with this version** (manifest
-  feature `root-ro`, checked beside the initramfs; explicit asset paths
-  taken from several images cannot be checked and are refused for such a
-  disk). On Firecracker a read-only disk whose journal needs replaying is
-  refused: replay it offline with `e2fsck -p -E journal_only`.
+- **On QEMU the image must be one built with this version** (the
+  `manifest.json` beside the initramfs must name it, carry its checksum and
+  list `root-ro`; explicit asset paths taken from several images cannot be
+  checked and are refused for such a disk). It is checked at every VMM start
+  of the view; keep explicit asset files unchanged while a VM uses them. On
+  Firecracker a read-only disk whose journal needs replaying is refused:
+  replay it offline with `e2fsck -p -E journal_only`.
 - **`sandbox.append` must not ask for `rw`** where gondolind cannot drop it
-  (quoted, or after `--`) when the root disk is read-only: such a start is
-  refused.
+  (quoted, also after a quoted value holding ` -- `, or after `--`), nor for
+  `gondolin.overlay`, when a read-only root disk boots as a view: such a
+  start is refused. A clean disk attached as a read-only device is not
+  checked (the device itself is read-only).
+- **A compressed qcow2 disk** (`qemu-img convert -c`) cannot be checked for a
+  journal to replay on the host, so a read-only boot makes it a view; on
+  QEMU with an image without `root-ro` it stays a read-only device as before
+  (a used journaled one then fails its boot). Convert it to an uncompressed
+  file (`qemu-img convert -O qcow2` without `-c`) to have it checked.
 - **Long kernel command lines are refused** instead of being cut: more than
   2047 bytes (2024 on krun, which appends its own arguments; less on
-  Firecracker on x86_64, which adds one argument per device). Use fewer or
+  Firecracker, which adds ` pci=off`, one argument per device on x86_64 and
+  an `earlycon` on aarch64). Use fewer or
   shorter tmpfs paths and mounts.
 - **Image builds** with a fixed `rootfs.sizeMb` need at least 48 MiB (the
   journal takes 16 MiB).

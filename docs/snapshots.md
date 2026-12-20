@@ -401,29 +401,31 @@ and never write the disk:
   always.
 - A disk whose journal needs replaying (its VM was stopped or killed without
   unmounting it, which includes every `vm.close()`), or whose superblock the
-  host cannot read (a qcow2 with compressed clusters), is attached below a
-  throwaway writable layer (QEMU's `snapshot=on`, a qcow2 overlay on krun) and
-  the guest is told to mount its root read-only (`ro`, the first argument of
-  the kernel command line). The guest's kernel replays the journal into the
-  layer, which goes with the VM. A read-only VM cannot be checkpointed. On
-  krun the kernel mounts the root itself and honours `ro` with any image; on
-  QEMU the guest's initramfs does, and a view is refused unless the
-  `manifest.json` beside the initramfs names it (with its checksum) and lists
-  the `root-ro` feature: an image built before this version would mount the
-  root read-write over the layer, and explicit asset paths from several
-  images, or an initramfs copied out of its image directory, cannot be told
-  apart from one. With a read-only root, `rw` in `sandbox.append` where
-  gondolind cannot drop it (quoted, or after `--`, which QEMU's initramfs
-  still reads) refuses the start. The guest's root user can still
-  remount it read-write and write into the layer: the disk stays untouched,
-  but the layer grows on the host (in the daemon's session directory under
-  the temporary directory on krun, in QEMU's `TMPDIR` on QEMU) up to the
-  disk's virtual size.
+  host cannot read (a qcow2 with compressed clusters; on QEMU with an image
+  that cannot take a view such a disk stays a read-only device), is attached
+  below a throwaway writable layer (QEMU's `snapshot=on`, a qcow2 overlay on
+  krun) and the guest is told to mount its root read-only (`ro`, the first
+  argument of the kernel command line). The guest's kernel replays the journal
+  into the layer, which goes with the VM. A read-only VM cannot be
+  checkpointed. On krun the kernel mounts the root itself and honours `ro`
+  with any image; on QEMU the guest's initramfs does, and a view is refused
+  unless the `manifest.json` beside the initramfs names it, carries its
+  checksum and lists the `root-ro` feature (checked at every VMM start): an
+  image built before this version would mount the root read-write over the
+  layer, and explicit asset paths from several images, or an initramfs copied
+  out of its image directory, cannot be told apart from one. For a view, `rw`
+  in `sandbox.append` where gondolind cannot drop it (quoted, or after `--`,
+  which QEMU's initramfs still reads), and `gondolin.overlay`, refuse the
+  start. The guest's root user can still remount it read-write and write into
+  the layer: the disk stays untouched, but the layer grows on the host (in the
+  daemon's session directory under the temporary directory on krun, in QEMU's
+  `TMPDIR` on QEMU) up to the disk's virtual size.
 - Firecracker has no such layer: it refuses a disk it attaches read-only (an
   own read-only disk, `rootfs.mode: "readonly"`, or the lower layer of the
-  guest's overlay in `cow` and `memory` modes) whose journal needs replaying. Replay it offline (`e2fsck -E journal_only DISK` on a raw
-  disk no VM uses); booting it read-write does not help, since that leaves
-  the journal to be replayed again.
+  guest's overlay in `cow` and `memory` modes) whose journal needs replaying.
+  Replay it offline (`e2fsck -E journal_only DISK` on a raw disk no VM uses);
+  booting it read-write does not help, since that leaves the journal to be
+  replayed again.
 - A block device given as the root disk is attached read-only as it is, so
   it must have been unmounted cleanly (no layer is made for one; replay its
   journal offline as above).
@@ -437,7 +439,8 @@ start timeout; the reason is in the guest's console, which the daemon passes
 on with protocol debugging (`GONDOLIN_DEBUG=protocol`, `sandbox.debug:
 ["protocol"]`). A kernel command line longer than the guest kernel takes
 (2047 bytes; 2024 on krun, since libkrun appends its own arguments; less on
-Firecracker on x86_64, which adds an argument per device), for example with
+Firecracker, which adds ` pci=off`, an argument per device on x86_64 and an
+`earlycon` on aarch64), for example with
 many long tmpfs paths, is refused at start: the kernel would cut it and drop
 the arguments at its end.
 
