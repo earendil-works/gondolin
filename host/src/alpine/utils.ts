@@ -175,8 +175,8 @@ export function findMke2fs(): string {
 export const ROOTFS_JOURNAL_MB = 16;
 
 /**
- * Smallest fixed rootfs size in `MiB`: the journal plus 32 MiB (mke2fs
- * refuses a journal of half the filesystem or more)
+ * Smallest fixed rootfs size in `MiB`: a chosen minimum, the journal plus
+ * 32 MiB for files (mke2fs itself takes the 16 MiB journal from 33 MiB)
  */
 export const ROOTFS_MIN_FIXED_MB = ROOTFS_JOURNAL_MB + 32;
 

@@ -122,7 +122,7 @@ export type SandboxServerOptions = {
   /** root disk image format */
   rootDiskFormat?: "raw" | "qcow2";
 
-  /** qemu readonly mode for the root disk */
+  /** boot the root disk read-only; the disk is never written (a disk whose journal needs replaying becomes a view below a throwaway layer) */
   rootDiskReadOnly?: boolean;
 
   /**
@@ -215,7 +215,7 @@ export type ResolvedSandboxServerOptions = {
   rootDiskPath: string;
   /** root disk image format */
   rootDiskFormat: "raw" | "qcow2";
-  /** qemu readonly mode for the root disk */
+  /** boot the root disk read-only (see `SandboxServerOptions.rootDiskReadOnly`) */
   rootDiskReadOnly: boolean;
 
   /** vm memory size (qemu syntax, e.g. "1G") */

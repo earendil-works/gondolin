@@ -671,7 +671,7 @@ mount_root() {
   if ! root_err=$(mount -t "\${root_fstype}" -o "\${root_opts}" "\${root_device}" "$1" 2>&1); then
     log_error "[initramfs] cannot mount \${root_device} (\${root_opts}): \${root_err}"
     if root_device_ro; then
-      log_error "[initramfs] a read-only root disk whose journal needs replaying cannot be mounted; boot it read-write once, or read-only through a gondolind that attaches read-only disks below a throwaway layer"
+      log_error "[initramfs] a read-only root disk whose journal needs replaying cannot be mounted here: replay it offline (e2fsck -E journal_only), or boot it read-only through a gondolind on QEMU or krun, which replays it into a throwaway layer"
     fi
     return 1
   fi

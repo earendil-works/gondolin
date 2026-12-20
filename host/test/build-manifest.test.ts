@@ -81,9 +81,16 @@ test("builder: exec-hangup is claimed only for a sandboxd that announces it", ()
       'binary\0features {"exec_signal","exec_hangup"}\0',
     );
     fs.writeFileSync(older, 'binary\0features {"exec_signal"}\0');
-    assert.deepEqual(guestImageFeatures(current), ["vsock", "exec-hangup"]);
-    assert.deepEqual(guestImageFeatures(older), ["vsock"]);
-    assert.deepEqual(guestImageFeatures(path.join(dir, "missing")), ["vsock"]);
+    assert.deepEqual(guestImageFeatures(current), [
+      "vsock",
+      "exec-hangup",
+      "root-ro",
+    ]);
+    assert.deepEqual(guestImageFeatures(older), ["vsock", "root-ro"]);
+    assert.deepEqual(guestImageFeatures(path.join(dir, "missing")), [
+      "vsock",
+      "root-ro",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

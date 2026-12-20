@@ -197,9 +197,15 @@ export function computeAssetBuildId(input: AssetBuildIdInput): string {
  * with `gondolin.vsock` (needed by `vmm: "firecracker"`, which has no
  * virtio-serial device); `exec-hangup`, its sandboxd keeps a hung-up exec
  * until the command's process group is empty and signals a command right
- * after it started
+ * after it started; `root-ro`, the initramfs mounts the root read-only when
+ * the kernel command line says `ro` (gondolind's read-only views on QEMU
+ * need it)
  */
-export const GUEST_IMAGE_FEATURES = ["vsock", "exec-hangup"] as const;
+export const GUEST_IMAGE_FEATURES = [
+  "vsock",
+  "exec-hangup",
+  "root-ro",
+] as const;
 
 export interface AssetManifest {
   /** manifest schema version */
