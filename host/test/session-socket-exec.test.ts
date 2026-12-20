@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { ensureGuestAssets } from "../src/assets.ts";
 import { decodeOutputFrame } from "../src/sandbox/control-protocol.ts";
 import {
   connectToSession,
@@ -180,6 +181,27 @@ const b64 = (s: string) => Buffer.from(s).toString("base64");
 
 const ownerNames = ["sdk", ...(nativeCli ? ["static"] : [])];
 
+/**
+ * Skip reason for tests that need this version's sandboxd (`exec-hangup` in
+ * the guest image's manifest: it keeps a hung-up exec until its process
+ * group is empty and signals a command right after it started)
+ */
+async function needsHangupImage(): Promise<string | false> {
+  const assets = await ensureGuestAssets();
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(
+        path.join(path.dirname(assets.kernelPath), "manifest.json"),
+        "utf8",
+      ),
+    );
+    if (manifest.features?.includes("exec-hangup")) return false;
+  } catch {
+    // no manifest
+  }
+  return "needs a guest image built with this version (exec-hangup)";
+}
+
 for (const ownerName of ownerNames) {
   const label = `session socket (${ownerName} owner)`;
 
@@ -275,10 +297,13 @@ for (const ownerName of ownerNames) {
     assert.equal(await waitForCount(socketPath, "^sleep 30[67]", 0), 0);
   });
 
+  // needs this version's sandboxd (a signal right after the fork)
   test(`${label}: commands hung up or signalled right as they start do not survive`, {
     skip,
     timeout,
-  }, async () => {
+  }, async (t) => {
+    const reason = await needsHangupImage();
+    if (reason) return t.skip(reason);
     const { socketPath } = await owner(ownerName);
     for (let i = 0; i < 16; i++) {
       const c = await connect(socketPath);
@@ -307,33 +332,86 @@ for (const ownerName of ownerNames) {
     assert.equal(await waitForCount(socketPath, "^sleep 30[89]", 0), 0);
   });
 
-  test(`${label}: a hung-up command with exhausted output credit still ends`, {
+  test(`${label}: a hung-up command blocked on its output ends`, {
     skip,
     timeout,
-  }, async () => {
+  }, async (t) => {
     const o = await owner(ownerName);
+    // only the SDK owner can show the exec ended: file operations wait for
+    // every running exec
+    if (!o.readFile) return t.skip("the static owner has no file operations");
     const c = await connect(o.socketPath);
-    // nobody grants credit: `yes` blocks once its window is used up
+    // nobody grants credit: the writer blocks once its window is used up,
+    // and it ignores the hang-up
     c.send({
       type: "exec",
       id: 50,
-      cmd: "yes",
-      argv: [],
+      cmd: "/bin/sh",
+      argv: ["-c", "trap '' HUP; exec yes"],
       stdout_window: 65536,
     });
     for (let i = 0; i < 100 && c.output().length < 65536; i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
     c.close();
-    assert.equal(await waitForCount(o.socketPath, "^yes", 0), 0);
-    // its admission and the file operations behind it are free again
-    if (o.readFile) {
-      const text = await Promise.race([
-        o.readFile("/etc/hostname"),
-        new Promise<string>((r) => setTimeout(() => r("timed out"), 5000)),
-      ]);
-      assert.notEqual(text, "timed out");
+    const text = await Promise.race([
+      o.readFile("/etc/hostname"),
+      new Promise<string>((r) => setTimeout(() => r("timed out"), 5000)),
+    ]);
+    assert.notEqual(text, "timed out", "the exec never ended");
+  });
+
+  test(`${label}: refused control messages leave the command to its client`, {
+    skip,
+    timeout,
+  }, async () => {
+    const { socketPath } = await owner(ownerName);
+    const c = await connect(socketPath);
+    try {
+      c.send({ type: "exec", id: 70, cmd: "sleep", argv: ["311"] });
+      assert.equal(await waitForCount(socketPath, "^sleep 311", 1), 1);
+      // refused by the daemon (rows 0; stdin to a command started without)
+      c.send({ type: "pty_resize", id: 70, rows: 0, cols: 80 });
+      c.send({ type: "stdin", id: 70, data: b64("x") });
+      for (let i = 0; i < 100 && c.errors.length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(
+        c.errors.map((e) => [e.code, e.id]),
+        [
+          ["invalid_request", 70],
+          ["stdin_disabled", 70],
+        ],
+      );
+      c.send({ type: "exec_signal", id: 70, signal: 15 });
+      assert.equal((await c.waitResponse(70))?.signal, 15);
+    } finally {
+      c.close();
     }
+  });
+
+  test(`${label}: a same-group child that ignores the hang-up ends at the SIGKILL`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const reason = await needsHangupImage();
+    if (reason) return t.skip(reason);
+    const { socketPath } = await owner(ownerName);
+    const c = await connect(socketPath);
+    // its own output closed: the exec's pipes reach EOF when the shell ends
+    c.send({
+      type: "exec",
+      id: 80,
+      cmd: "/bin/sh",
+      argv: [
+        "-c",
+        "(trap '' HUP; exec sleep 312) </dev/null >/dev/null 2>&1 & wait",
+      ],
+      stdin: true,
+    });
+    assert.equal(await waitForCount(socketPath, "^sleep 312", 1), 1);
+    c.close();
+    assert.equal(await waitForCount(socketPath, "^sleep 312", 0), 0);
   });
 
   test(`${label}: an invalid signal is refused without losing the command`, {
@@ -458,3 +536,111 @@ for (const [name, cli] of clis()) {
     assert.equal(await waitForCount(socketPath, "^sleep 303", 0), 0);
   });
 }
+
+test("session socket (sdk owner): an escaped writer holding the output stops blocking the VM after the SIGKILL", {
+  skip,
+  timeout,
+}, async (t) => {
+  const reason = await needsHangupImage();
+  if (reason) return t.skip(reason);
+  const o = await owner("sdk");
+  const c = await connect(o.socketPath);
+  // outside the command's group: no signal reaches it, but it holds the
+  // command's stdout and keeps writing
+  c.send({
+    type: "exec",
+    id: 90,
+    cmd: "/bin/sh",
+    argv: ["-c", "setsid sh -c 'while :; do echo escaped; done' & sleep 1000"],
+    stdout_window: 65536,
+  });
+  await new Promise((r) => setTimeout(r, 300));
+  c.close();
+  try {
+    const text = await Promise.race([
+      o.readFile!("/etc/hostname"),
+      new Promise<string>((r) => setTimeout(() => r("timed out"), 6000)),
+    ]);
+    assert.notEqual(text, "timed out", "the exec still blocks file operations");
+  } finally {
+    await run(o.socketPath, "pkill -f 'while :; do echo escaped' || true");
+  }
+});
+
+for (const vmm of ["krun", "qemu"] as const) {
+  test(`session socket (${vmm}, cold start): a hang-up or a signal before the guest announced itself still ends the command`, {
+    skip,
+    timeout,
+  }, async (t) => {
+    const reason = await needsHangupImage();
+    if (reason) return t.skip(reason);
+    // no VFS: start() does not wait for the guest to speak
+    let vm: VM;
+    try {
+      vm = await VM.create({ vfs: null, sandbox: { vmm } });
+      await vm.start();
+    } catch (err) {
+      return t.skip(`${vmm} unavailable: ${(err as Error).message}`);
+    }
+    try {
+      const { socketPath } = (await findSession(vm.id))!;
+      const a = await connect(socketPath);
+      a.send({ type: "exec", id: 1, cmd: "sleep", argv: ["313"], stdin: true });
+      a.close();
+      const b = await connect(socketPath);
+      b.send({ type: "exec", id: 2, cmd: "sleep", argv: ["314"] });
+      b.send({ type: "exec_signal", id: 2, signal: 9 });
+      assert.equal((await b.waitResponse(2, 15000))?.signal, 9);
+      b.close();
+      assert.equal(await waitForCount(socketPath, "^sleep 31[34]", 0), 0);
+    } finally {
+      await vm.close();
+    }
+  });
+}
+
+test("session socket (sdk owner): stdin beyond the queue limit is refused without stranding the command", {
+  skip,
+  timeout,
+}, async (t) => {
+  const vm = await VM.create({
+    sandbox: { maxStdinBytes: 16384, maxQueuedStdinBytes: 16384 },
+  });
+  t.after(() => vm.close());
+  await vm.start();
+  const { socketPath } = (await findSession(vm.id))!;
+  const c = await connect(socketPath);
+  try {
+    c.send({
+      type: "exec",
+      id: 1,
+      cmd: "/bin/sh",
+      argv: ["-c", "sleep 1; wc -c > /tmp/counted"],
+      stdin: true,
+    });
+    // one message far beyond what the session queues: split, and refused
+    // past the limit
+    c.send({
+      type: "stdin",
+      id: 1,
+      data: Buffer.alloc(5 * 1024 * 1024).toString("base64"),
+      eof: true,
+    });
+    for (
+      let i = 0;
+      i < 200 && !c.errors.some((e) => e.code === "payload_too_large");
+      i++
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(
+      c.errors.some((e) => e.code === "payload_too_large"),
+      JSON.stringify(c.errors),
+    );
+    // still its client's: a signal reaches it
+    c.send({ type: "exec_signal", id: 1, signal: 9 });
+    assert.equal((await c.waitResponse(1))?.signal, 9);
+  } finally {
+    c.close();
+  }
+});

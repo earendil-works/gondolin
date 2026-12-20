@@ -493,22 +493,100 @@ for (const [name, cli] of [
   ["node", [process.execPath, "bin/gondolin.ts"]],
   ...(resolveNativeCli() ? [["native", [resolveNativeCli()!]]] : []),
 ] as Array<[string, string[]]>) {
-  test(`cli exec --sock --stdin (${name}): a session that never acknowledges stdin fails clearly`, {
-    timeout: 30_000,
-  }, async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
-    const socketPath = path.join(dir, "legacy.sock");
-    let received = 0;
-    const server = net.createServer((socket) => {
-      socket.on("error", () => {});
-      readClientMessages(socket, (message) => {
-        if (message.type === "stdin" && typeof message.data === "string") {
-          received += Buffer.from(message.data, "base64").length;
-        }
+  for (const chatty of [false, true])
+    test(`cli exec --sock --stdin (${name}${chatty ? ", output meanwhile" : ""}): a session that never acknowledges stdin fails clearly`, {
+      timeout: 30_000,
+    }, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
+      const socketPath = path.join(dir, "legacy.sock");
+      let received = 0;
+      const server = net.createServer((socket) => {
+        socket.on("error", () => {});
+        // output every second must not restart the 10 s
+        const ticks = chatty
+          ? setInterval(
+              () => sendOutput(socket, 1, "stdout", Buffer.from(".")),
+              1000,
+            )
+          : undefined;
+        socket.on("close", () => clearInterval(ticks));
+        readClientMessages(socket, (message) => {
+          if (message.type === "stdin" && typeof message.data === "string") {
+            received += Buffer.from(message.data, "base64").length;
+          }
+        });
       });
+      await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+      try {
+        const child = spawn(
+          cli[0]!,
+          [
+            ...cli.slice(1),
+            "exec",
+            "--sock",
+            socketPath,
+            "--stdin",
+            "--",
+            "wc",
+            "-c",
+          ],
+          { cwd: hostDir, stdio: ["pipe", "pipe", "pipe"] },
+        );
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (d) => {
+          stderr += d;
+        });
+        child.stdin.on("error", () => {});
+        child.stdin.end(Buffer.alloc(2 * 1024 * 1024));
+        const status = await new Promise<number | null>((resolve) =>
+          child.on("close", resolve),
+        );
+        assert.notEqual(status, 0);
+        assert.match(stderr, /acknowledged no stdin within 10 s/);
+        assert.ok(
+          received >= 1024 * 1024 && received < 2 * 1024 * 1024,
+          `${received}`,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
-    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-    try {
+}
+
+/**
+ * A session whose metadata says it acknowledges stdin is never judged by
+ * silence: its acknowledgements may come late (an exec queued behind a file
+ * operation), and the CLI waits for them.
+ */
+test("cli exec --sock --stdin: an owner announcing stdin_ack is not timed out", {
+  timeout: 40_000,
+}, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cli-exec-"));
+  const socketPath = path.join(dir, "session.sock");
+  fs.writeFileSync(
+    path.join(dir, "session.json"),
+    JSON.stringify({
+      id: "session",
+      pid: process.pid,
+      socketPath,
+      createdAt: "",
+      features: ["stdin_ack"],
+    }),
+  );
+  const sockets: net.Socket[] = [];
+  const server = net.createServer((socket) => {
+    sockets.push(socket);
+    socket.on("error", () => {});
+    readClientMessages(socket, () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    const clis = [
+      [process.execPath, "bin/gondolin.ts"],
+      ...(resolveNativeCli() ? [[resolveNativeCli()!]] : []),
+    ];
+    const runs = clis.map((cli) => {
       const child = spawn(
         cli[0]!,
         [
@@ -521,26 +599,32 @@ for (const [name, cli] of [
           "wc",
           "-c",
         ],
-        { cwd: hostDir, stdio: ["pipe", "pipe", "pipe"] },
+        {
+          cwd: hostDir,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
       );
-      let stderr = "";
-      child.stderr.setEncoding("utf8").on("data", (d) => {
-        stderr += d;
-      });
       child.stdin.on("error", () => {});
       child.stdin.end(Buffer.alloc(2 * 1024 * 1024));
-      const status = await new Promise<number | null>((resolve) =>
-        child.on("close", resolve),
+      let exited = false;
+      const status = new Promise<number | null>((resolve) =>
+        child.on("close", (c) => {
+          exited = true;
+          resolve(c);
+        }),
       );
-      assert.notEqual(status, 0);
-      assert.match(stderr, /acknowledges no stdin/);
-      assert.ok(
-        received >= 1024 * 1024 && received < 2 * 1024 * 1024,
-        `${received}`,
-      );
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-}
+      return { status, exited: () => exited };
+    });
+    await new Promise((r) => setTimeout(r, 11_000));
+    for (const r of runs)
+      assert.equal(r.exited(), false, "gave up on a current owner");
+    // the owner answers at last
+    for (const s of sockets)
+      sendJson(s, { type: "exec_response", id: 1, exit_code: 0 });
+    for (const r of runs) assert.equal(await r.status, 0);
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
