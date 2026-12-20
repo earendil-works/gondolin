@@ -78,16 +78,17 @@ krun ([Snapshots](./snapshots.md)). Things to check:
   `gondolin.overlay`, when a read-only root disk boots as a view: such a
   start is refused. A clean disk attached as a read-only device is not
   checked (the device itself is read-only).
-- **A compressed qcow2 disk** (`qemu-img convert -c`) cannot be checked for a
-  journal to replay on the host, so a read-only boot makes it a view; on
-  QEMU with an image without `root-ro` it stays a read-only device as before
-  (a used journaled one then fails its boot). Convert it to an uncompressed
-  file (`qemu-img convert -O qcow2` without `-c`) to have it checked.
+- **A compressed qcow2 disk** (`qemu-img convert -c`) is checked like any
+  other: a clean one stays a read-only device, a used journaled one is a
+  view (refused at once on QEMU with an image without `root-ro`). Only a
+  compression type other than zlib (`-o compression_type=zstd`) cannot be
+  checked on the host: a read-only boot makes such a disk a view, and on
+  QEMU with an image without `root-ro` it stays a read-only device as
+  before (a used journaled one then fails its boot with a start timeout).
 - **Long kernel command lines are refused** instead of being cut: more than
   2047 bytes (2024 on krun, which appends its own arguments; less on
   Firecracker, which adds ` pci=off`, one argument per device on x86_64 and
-  an `earlycon` on aarch64). Use fewer or
-  shorter tmpfs paths and mounts.
+  an `earlycon` on aarch64). Use fewer or shorter tmpfs paths and mounts.
 - **Image builds** with a fixed `rootfs.sizeMb` need at least 48 MiB (the
   journal takes 16 MiB).
 

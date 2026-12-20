@@ -400,9 +400,10 @@ and never write the disk:
 - A disk whose filesystem is clean is attached as a read-only device, as
   always.
 - A disk whose journal needs replaying (its VM was stopped or killed without
-  unmounting it, which includes every `vm.close()`), or whose superblock the
-  host cannot read (a qcow2 with compressed clusters; on QEMU with an image
-  that cannot take a view such a disk stays a read-only device), is attached
+  unmounting it, which includes every `vm.close()`; compressed qcow2
+  clusters are read too), or whose superblock the host cannot read (a qcow2
+  compressed with another type than zlib; on QEMU with an image that cannot
+  take a view such a disk stays a read-only device), is attached
   below a throwaway writable layer (QEMU's `snapshot=on`, a qcow2 overlay on
   krun) and the guest is told to mount its root read-only (`ro`, the first
   argument of the kernel command line). The guest's kernel replays the journal
@@ -414,9 +415,9 @@ and never write the disk:
   image built before this version would mount the root read-write over the
   layer, and explicit asset paths from several images, or an initramfs copied
   out of its image directory, cannot be told apart from one. For a view, `rw`
-  in `sandbox.append` where gondolind cannot drop it (quoted, or after `--`,
-  which QEMU's initramfs still reads), and `gondolin.overlay`, refuse the
-  start. The guest's root user can still remount it read-write and write into
+  in `sandbox.append` where gondolind cannot drop it (quoted, also after a
+  quoted value holding ` -- `, or after `--`, which QEMU's initramfs still
+  reads), and `gondolin.overlay`, refuse the start. The guest's root user can still remount it read-write and write into
   the layer: the disk stays untouched, but the layer grows on the host (in the
   daemon's session directory under the temporary directory on krun, in QEMU's
   `TMPDIR` on QEMU) up to the disk's virtual size.
@@ -440,9 +441,8 @@ on with protocol debugging (`GONDOLIN_DEBUG=protocol`, `sandbox.debug:
 ["protocol"]`). A kernel command line longer than the guest kernel takes
 (2047 bytes; 2024 on krun, since libkrun appends its own arguments; less on
 Firecracker, which adds ` pci=off`, an argument per device on x86_64 and an
-`earlycon` on aarch64), for example with
-many long tmpfs paths, is refused at start: the kernel would cut it and drop
-the arguments at its end.
+`earlycon` on aarch64), for example with many long tmpfs paths, is refused
+at start: the kernel would cut it and drop the arguments at its end.
 
 Disks made from older images have no journal and still boot as before. To
 give one a journal, run `tune2fs -O has_journal /dev/vda` in the guest (the
