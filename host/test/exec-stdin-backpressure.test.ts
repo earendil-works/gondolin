@@ -72,3 +72,43 @@ test("exec write() reports backpressure and drain() releases it", {
     assert.ok(sawBackpressure, "expected write() to signal backpressure");
   });
 });
+
+test("one large write() reaches the command whole", {
+  skip,
+  timeout: 120_000,
+}, async () => {
+  await withVm(vmKey, vmOptions, async (vm) => {
+    const proc = vm.exec(["/bin/sh", "-c", "sleep 1; wc -c"], { stdin: true });
+    // far beyond what the session queues per command: paced, not refused
+    proc.write(Buffer.alloc(16 * 1024 * 1024));
+    proc.end();
+    const result = await proc;
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stdout.trim(), String(16 * 1024 * 1024));
+  });
+});
+
+test("automatic stdin with small session limits arrives whole", {
+  skip,
+  timeout: 120_000,
+}, async () => {
+  await withVm(
+    "exec-stdin-small-limits",
+    {
+      sandbox: {
+        console: "none" as const,
+        maxStdinBytes: 16384,
+        maxQueuedStdinBytes: 16384,
+      },
+    },
+    async (vm) => {
+      const n = 6 * 1024 * 1024;
+      const result = await vm.exec(["/bin/sh", "-c", "sleep 1; wc -c"], {
+        stdin: Buffer.alloc(n),
+      });
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(result.stdout.trim(), String(n));
+    },
+  );
+  await closeVm("exec-stdin-small-limits");
+});

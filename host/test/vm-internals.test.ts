@@ -1218,6 +1218,73 @@ test("vm internals: a VM whose first start failed is started again by an implici
   }
 });
 
+test("vm internals: stdin the server refuses fails the exec and kills the command", async () => {
+  const { vm, cleanup } = makeVm({ autoStart: true, vfs: null });
+  try {
+    const sent: any[] = [];
+    let onMessage: ((data: any, isBinary: boolean) => void) | null = null;
+    (vm as any).server = {
+      start: async () => {},
+      connect: (m: any) => {
+        onMessage = m;
+        return { send: (msg: any) => sent.push(msg), close: () => {} };
+      },
+    };
+    await (vm as any).ensureConnection();
+    (vm as any).ensureVmmAvailable = () => {};
+    (vm as any).ensureRunning = async () => {};
+    (vm as any).ensureVfsReady = async () => {};
+    (vm as any).ensureSessionIpc = async () => {};
+    const proc = vm.exec(["wc", "-c"], { stdin: true });
+    await new Promise((r) => setTimeout(r, 10));
+    const exec = sent.find((m) => m.type === "exec");
+    assert.ok(exec, JSON.stringify(sent));
+    proc.write("hello");
+    const failed = proc.result.then(
+      () => "resolved",
+      (e: Error) => e.message,
+    );
+    onMessage!(
+      JSON.stringify({
+        type: "error",
+        id: exec.id,
+        code: "payload_too_large",
+        message: "queued stdin exceeds limit",
+        final: false,
+      }),
+      false,
+    );
+    assert.match(await failed, /stdin was refused: payload_too_large/);
+    assert.ok(
+      sent.some(
+        (m) => m.type === "exec_signal" && m.id === exec.id && m.signal === 9,
+      ),
+      JSON.stringify(sent),
+    );
+    // other refusals leave the command running
+    const other = vm.exec(["sleep", "1"]);
+    await new Promise((r) => setTimeout(r, 10));
+    const second = sent.filter((m) => m.type === "exec").at(-1);
+    onMessage!(
+      JSON.stringify({
+        type: "error",
+        id: second.id,
+        code: "invalid_request",
+        message: "invalid pty size",
+        final: false,
+      }),
+      false,
+    );
+    onMessage!(
+      JSON.stringify({ type: "exec_response", id: second.id, exit_code: 0 }),
+      false,
+    );
+    assert.equal((await other).exitCode, 0);
+  } finally {
+    cleanup();
+  }
+});
+
 test("vm internals: ensureRunning throws when stopped and autoStart disabled", async () => {
   const { vm, cleanup } = makeVm({ autoStart: false, vfs: null });
   try {

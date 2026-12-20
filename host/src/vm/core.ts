@@ -105,6 +105,7 @@ import {
   resolveOutputMode,
   applyOutputChunk,
   ackStdin,
+  STDIN_HIGH_WATER_BYTES,
   addPendingStdin,
   waitStdinDrain,
   normalizeCommand,
@@ -1660,11 +1661,9 @@ fi
     if (session.requestReady) return;
     session.requestReady = true;
 
-    if (session.pendingSignal !== null) {
-      const signal = session.pendingSignal;
-      session.pendingSignal = null;
-      this.sendExecSignalNow(session.id, signal);
-    }
+    const signals = session.pendingSignals;
+    session.pendingSignals = [];
+    for (const signal of signals) this.sendExecSignalNow(session.id, signal);
 
     if (session.pendingResize) {
       const { rows, cols } = session.pendingResize;
@@ -1709,17 +1708,78 @@ fi
     this.sendStdinEofNow(id);
   }
 
+  /**
+   * Queues stdin for the server in messages of its per-message limit and
+   * sends what it may queue: at most its per-exec queue limit (and its
+   * session-wide one across execs) unacknowledged, so it never has to
+   * refuse any of it; the rest goes as `stdin_ack`s come back.
+   */
   private sendStdinDataNow(id: number, data: Buffer | string) {
+    const session = this.sessions.get(id);
+    if (!session) return;
     const payload = typeof data === "string" ? Buffer.from(data) : data;
     const chunkBytes = this.stdinChunkBytes();
     for (let offset = 0; offset < payload.length; offset += chunkBytes) {
-      // raw bytes (in-process); a copy, so callers may reuse their buffer
-      this.sendJson({
-        type: "stdin",
-        id,
-        data: Buffer.from(payload.subarray(offset, offset + chunkBytes)),
-      });
+      // a copy, so callers may reuse their buffer
+      session.stdinOutbox.push(
+        Buffer.from(payload.subarray(offset, offset + chunkBytes)),
+      );
     }
+    this.flushStdinOutbox(session);
+  }
+
+  /** stdin in flight to the server across execs in `bytes` */
+  private stdinInFlightTotal = 0;
+
+  private flushStdinOutbox(session: ExecSession) {
+    const perExec = Math.min(
+      STDIN_HIGH_WATER_BYTES,
+      this.resolvedSandboxOptions.maxQueuedStdinBytes,
+    );
+    const total = this.resolvedSandboxOptions.maxTotalQueuedStdinBytes;
+    while (session.stdinOutbox.length > 0) {
+      const chunk = session.stdinOutbox[0]!;
+      const fits =
+        session.stdinInFlight + chunk.length <= perExec &&
+        this.stdinInFlightTotal + chunk.length <= total;
+      // nothing in flight anywhere: one message always fits
+      if (!fits && (session.stdinInFlight > 0 || this.stdinInFlightTotal > 0)) {
+        break;
+      }
+      session.stdinOutbox.shift();
+      session.stdinInFlight += chunk.length;
+      this.stdinInFlightTotal += chunk.length;
+      this.sendJson({ type: "stdin", id: session.id, data: chunk });
+    }
+    if (session.stdinOutbox.length === 0 && session.stdinEofQueued) {
+      session.stdinEofQueued = false;
+      this.sendJson({ type: "stdin", id: session.id, eof: true });
+    }
+  }
+
+  /** The server forwarded `bytes` of `session`'s stdin: send what waits */
+  private stdinAcked(session: ExecSession, bytes: number) {
+    const acked = Math.min(bytes, session.stdinInFlight);
+    session.stdinInFlight -= acked;
+    this.stdinInFlightTotal = Math.max(0, this.stdinInFlightTotal - acked);
+    this.flushStdinOutbox(session);
+    // room across execs: others may go on too
+    for (const other of this.sessions.values()) {
+      if (other !== session && other.stdinOutbox.length > 0) {
+        this.flushStdinOutbox(other);
+      }
+    }
+  }
+
+  /** `session` is gone: its stdin in flight no longer counts */
+  private forgetStdin(session: ExecSession) {
+    this.stdinInFlightTotal = Math.max(
+      0,
+      this.stdinInFlightTotal - session.stdinInFlight,
+    );
+    session.stdinInFlight = 0;
+    session.stdinOutbox = [];
+    session.stdinEofQueued = false;
   }
 
   /** stdin message size: the server's per-message limit (64 KiB default) */
@@ -1731,6 +1791,12 @@ fi
   }
 
   private sendStdinEofNow(id: number) {
+    const session = this.sessions.get(id);
+    if (session && session.stdinOutbox.length > 0) {
+      // after the data still waiting
+      session.stdinEofQueued = true;
+      return;
+    }
     this.sendJson({
       type: "stdin",
       id,
@@ -1754,13 +1820,13 @@ fi
   /**
    * Signal the exec's process group in the guest (Linux signal number).
    * Returns `false` when the exec already finished. Before the exec reached
-   * the server the signal is kept and sent right after the exec.
+   * the server the signals are kept, in order, and sent right after the exec.
    */
   private sendExecSignal(id: number, signal: number): boolean {
     const session = this.sessions.get(id);
     if (!session) return false;
     if (!session.requestReady) {
-      session.pendingSignal = signal;
+      session.pendingSignals.push(signal);
       return true;
     }
     this.sendExecSignalNow(id, signal);
@@ -2092,7 +2158,11 @@ fi
 
     if (message.type === "stdin_ack") {
       const session = this.sessions.get(message.id);
-      if (session) ackStdin(session, Number(message.bytes) || 0);
+      if (session) {
+        const bytes = Number(message.bytes) || 0;
+        ackStdin(session, bytes);
+        this.stdinAcked(session, bytes);
+      }
       return;
     }
 
@@ -2128,6 +2198,7 @@ fi
     const session = this.sessions.get(message.id);
     if (!session) return;
     this.sessions.delete(message.id);
+    this.forgetStdin(session);
     finishExecSession(session, message.exit_code ?? 1, message.signal);
   }
 
@@ -2159,18 +2230,39 @@ fi
       }
       return;
     }
-    // a refused control message (an invalid resize, say): the command
-    // runs on and its exec_response still comes
-    if (message.final === false) return;
     const session = this.sessions.get(message.id);
+    if (message.final === false) {
+      // stdin the server refused never reaches the command: its input is
+      // incomplete, and a result would be wrong without a word. The exec
+      // fails, and the command is killed.
+      if (session && STDIN_REFUSALS.has(message.code)) {
+        this.sessions.delete(message.id);
+        this.forgetStdin(session);
+        rejectExecSession(
+          session,
+          new Error(`stdin was refused: ${message.code}: ${message.message}`),
+        );
+        try {
+          this.sendExecSignalNow(message.id, 9);
+        } catch {
+          // no connection: nothing runs any more
+        }
+        return;
+      }
+      // a refused control message (an invalid resize, say): the command
+      // runs on and its exec_response still comes
+      return;
+    }
     if (session) {
       this.sessions.delete(message.id);
+      this.forgetStdin(session);
       rejectExecSession(session, error);
     }
   }
 
   private rejectAll(error: Error) {
     for (const session of this.sessions.values()) {
+      this.forgetStdin(session);
       rejectExecSession(session, error);
     }
     this.sessions.clear();
@@ -2458,6 +2550,12 @@ export function checkVmmVersion(
     });
   });
 }
+/** Errors by which the server refused stdin of a running command */
+const STDIN_REFUSALS = new Set([
+  "payload_too_large",
+  "stdin_backpressure",
+  "stdin_chunk_too_large",
+]);
 
 /**
  * The controller's own root disk (`sandbox.rootDisk*`): attached as is, the

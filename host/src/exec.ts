@@ -430,13 +430,20 @@ export type ExecSession = {
   /** writers waiting for {@link stdinPendingBytes} to fall below the high-water mark */
   stdinDrainWaiters: Array<() => void>;
 
+  /** stdin chunks not sent to the server yet (beyond what it may queue) */
+  stdinOutbox: Buffer[];
+  /** stdin sent to the server and not acknowledged yet in `bytes` */
+  stdinInFlight: number;
+  /** the end of stdin waits for {@link stdinOutbox} */
+  stdinEofQueued: boolean;
+
   requestReady: boolean;
   pendingStdin: Array<
     { type: "data"; data: Buffer | string } | { type: "eof" }
   >;
   pendingResize: { rows: number; cols: number } | null;
-  /** signal requested before the exec reached the server (Linux number) */
-  pendingSignal: number | null;
+  /** signals requested before the exec reached the server, in order (Linux numbers) */
+  pendingSignals: number[];
 };
 
 /**
@@ -776,10 +783,13 @@ export function createExecSession(
     signal: options.signal,
     stdinPendingBytes: 0,
     stdinDrainWaiters: [],
+    stdinOutbox: [],
+    stdinInFlight: 0,
+    stdinEofQueued: false,
     requestReady: false,
     pendingStdin: [],
     pendingResize: null,
-    pendingSignal: null,
+    pendingSignals: [],
   };
 
   if (session.stdoutMode.mode === "pipe") {
