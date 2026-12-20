@@ -1208,8 +1208,8 @@ fi
       const onAbort = () => {
         if (!this.sessions.has(id)) return;
         this.sendExecSignal(id, killSignal);
+        this.removeSession(session);
         rejectExecSession(session, new Error("exec aborted"));
-        this.sessions.delete(id);
       };
       session.signalListener = onAbort;
       if (options.signal.aborted) {
@@ -1240,7 +1240,7 @@ fi
       sendStdinEof: (id) => this.sendStdinEof(id),
       sendResize: (id, rows, cols) => this.sendPtyResize(id, rows, cols),
       sendSignal: (id, signal) => this.sendExecSignal(id, signal),
-      cleanup: (id) => this.sessions.delete(id),
+      cleanup: () => this.removeSession(session),
     });
 
     // Start the command asynchronously
@@ -1290,8 +1290,8 @@ fi
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
+      this.removeSession(session);
       rejectExecSession(session, error);
-      this.sessions.delete(id);
     }
   }
 
@@ -1617,7 +1617,7 @@ fi
       const id = this.nextId;
       this.nextId = this.nextId + 1;
       if (this.nextId > MAX_REQUEST_ID) this.nextId = 1;
-      if (!this.sessions.has(id)) return id;
+      if (!this.sessions.has(id) && !this.retiredStdin.has(id)) return id;
     }
     throw new Error("no available request ids");
   }
@@ -1651,9 +1651,66 @@ fi
         }
       }
     } catch (err) {
+      // the input failed: the command must not wait for the rest of it
       const error = err instanceof Error ? err : new Error(String(err));
+      if (this.sessions.get(id) === session && session.requestReady) {
+        try {
+          this.sendExecSignalNow(id, 9);
+        } catch {
+          // no connection: nothing runs any more
+        }
+      }
+      this.removeSession(session);
       rejectExecSession(session, error);
-      this.sessions.delete(id);
+    }
+  }
+
+  /**
+   * Drops `session` from the running execs (once): its unsent stdin is
+   * dropped, and writers of other execs waiting for room go on. Its stdin in
+   * flight stops counting once the server is done with the exec
+   * (`serverDone`: its exec_response or final error came, or it never got
+   * the exec); until then (an abort, a failed input) it counts as retired,
+   * released by its acknowledgements and its end. Returns whether it was
+   * still there.
+   */
+  private removeSession(session: ExecSession, serverDone = false): boolean {
+    if (this.sessions.get(session.id) !== session) return false;
+    this.sessions.delete(session.id);
+    if (!serverDone && session.requestReady && session.stdinInFlight > 0) {
+      this.retiredStdin.set(session.id, session.stdinInFlight);
+      session.stdinInFlight = 0;
+    }
+    const freed = session.stdinInFlight > 0;
+    this.forgetStdin(session);
+    if (freed) this.flushWaitingStdin();
+    return true;
+  }
+
+  /** stdin in flight of execs dropped before the server ended them, by id, in `bytes` (still counted in {@link stdinInFlightTotal}) */
+  private retiredStdin = new Map<number, number>();
+
+  /** The server acknowledged or ended a retired exec's stdin: release it */
+  private releaseRetiredStdin(id: number, bytes?: number) {
+    const held = this.retiredStdin.get(id);
+    if (held === undefined) return;
+    const released = bytes === undefined ? held : Math.min(bytes, held);
+    if (released >= held) this.retiredStdin.delete(id);
+    else this.retiredStdin.set(id, held - released);
+    this.stdinInFlightTotal = Math.max(0, this.stdinInFlightTotal - released);
+    if (released > 0) this.flushWaitingStdin();
+  }
+
+  /** Sends what other execs' stdin may now send (room came free) */
+  private flushWaitingStdin(except?: ExecSession) {
+    for (const other of this.sessions.values()) {
+      if (other === except || other.stdinOutbox.length === 0) continue;
+      try {
+        this.flushStdinOutbox(other);
+      } catch {
+        // no connection: rejectAll ends them
+        return;
+      }
     }
   }
 
@@ -1764,11 +1821,7 @@ fi
     this.stdinInFlightTotal = Math.max(0, this.stdinInFlightTotal - acked);
     this.flushStdinOutbox(session);
     // room across execs: others may go on too
-    for (const other of this.sessions.values()) {
-      if (other !== session && other.stdinOutbox.length > 0) {
-        this.flushStdinOutbox(other);
-      }
-    }
+    this.flushWaitingStdin(session);
   }
 
   /** `session` is gone: its stdin in flight no longer counts */
@@ -2096,7 +2149,7 @@ fi
       this.markSessionReady(session);
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      this.sessions.delete(id);
+      this.removeSession(session);
       rejectExecSession(session, error);
     }
 
@@ -2158,7 +2211,9 @@ fi
 
     if (message.type === "stdin_ack") {
       const session = this.sessions.get(message.id);
-      if (session) {
+      if (!session) {
+        this.releaseRetiredStdin(message.id, Number(message.bytes) || 0);
+      } else {
         const bytes = Number(message.bytes) || 0;
         ackStdin(session, bytes);
         this.stdinAcked(session, bytes);
@@ -2195,10 +2250,10 @@ fi
   }
 
   private handleExecResponse(message: ExecResponseMessage) {
+    this.releaseRetiredStdin(message.id);
     const session = this.sessions.get(message.id);
     if (!session) return;
-    this.sessions.delete(message.id);
-    this.forgetStdin(session);
+    this.removeSession(session, true);
     finishExecSession(session, message.exit_code ?? 1, message.signal);
   }
 
@@ -2236,8 +2291,7 @@ fi
       // incomplete, and a result would be wrong without a word. The exec
       // fails, and the command is killed.
       if (session && STDIN_REFUSALS.has(message.code)) {
-        this.sessions.delete(message.id);
-        this.forgetStdin(session);
+        this.removeSession(session);
         rejectExecSession(
           session,
           new Error(`stdin was refused: ${message.code}: ${message.message}`),
@@ -2253,19 +2307,24 @@ fi
       // runs on and its exec_response still comes
       return;
     }
+    // a final error: the server is done with the exec
+    this.releaseRetiredStdin(message.id);
     if (session) {
-      this.sessions.delete(message.id);
-      this.forgetStdin(session);
+      this.removeSession(session, true);
       rejectExecSession(session, error);
     }
   }
 
   private rejectAll(error: Error) {
-    for (const session of this.sessions.values()) {
+    // the connection is gone: nothing more is sent, nothing stays in flight
+    const sessions = [...this.sessions.values()];
+    this.sessions.clear();
+    this.retiredStdin.clear();
+    this.stdinInFlightTotal = 0;
+    for (const session of sessions) {
       this.forgetStdin(session);
       rejectExecSession(session, error);
     }
-    this.sessions.clear();
   }
 
   private handleDisconnect(error?: Error) {

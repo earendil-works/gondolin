@@ -112,3 +112,111 @@ test("automatic stdin with small session limits arrives whole", {
   );
   await closeVm("exec-stdin-small-limits");
 });
+
+test("aborted stdin uploads give their room back", {
+  skip,
+  timeout: 120_000,
+}, async () => {
+  await withVm(vmKey, vmOptions, async (vm) => {
+    // each aborted mid-upload: their stdin in flight must not stay counted
+    for (let i = 0; i < 32; i++) {
+      const ac = new AbortController();
+      const proc = vm.exec(["/bin/sh", "-c", "sleep 5; wc -c"], {
+        stdin: true,
+        signal: ac.signal,
+      });
+      const ended = proc.result.catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 20));
+      proc.write(Buffer.alloc(1024 * 1024));
+      ac.abort();
+      await ended;
+    }
+    const result = await vm.exec(["/bin/sh", "-c", "wc -c"], {
+      stdin: Buffer.alloc(64 * 1024),
+    });
+    assert.equal(result.stdout.trim(), String(64 * 1024));
+  });
+});
+
+const smallKey = "exec-stdin-tiny-limits";
+const smallOptions = {
+  sandbox: {
+    console: "none" as const,
+    maxStdinBytes: 16384,
+    maxQueuedStdinBytes: 16384,
+    maxTotalQueuedStdinBytes: 16384,
+  },
+};
+
+test("with small limits an abort or a failed input leaves room for the next command", {
+  skip,
+  timeout: 120_000,
+}, async () => {
+  await withVm(smallKey, smallOptions, async (vm) => {
+    const ac = new AbortController();
+    const aborted = vm.exec(["/bin/sh", "-c", "sleep 5; wc -c"], {
+      stdin: true,
+      signal: ac.signal,
+    });
+    const ended = aborted.result.catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    aborted.write(Buffer.alloc(1024 * 1024));
+    ac.abort();
+    await ended;
+    const first = await vm.exec(["/bin/sh", "-c", "wc -c"], {
+      stdin: Buffer.alloc(100_000),
+    });
+    assert.equal(first.stdout.trim(), "100000");
+
+    // an input that fails: the exec fails and its command is ended
+    async function* failing() {
+      yield Buffer.alloc(16384);
+      throw new Error("producer failed");
+    }
+    await assert.rejects(
+      vm.exec(["/bin/sh", "-c", "wc -c; echo ran > /tmp/failed-input"], {
+        stdin: failing(),
+      }).result,
+      /producer failed/,
+    );
+    const second = await vm.exec(["/bin/sh", "-c", "wc -c"], {
+      stdin: Buffer.alloc(100_000),
+    });
+    assert.equal(second.stdout.trim(), "100000");
+    // the command did not go on with half its input, and file operations
+    // are not held by it
+    const ran = await vm.exec([
+      "/bin/sh",
+      "-c",
+      "cat /tmp/failed-input 2>/dev/null || echo none",
+    ]);
+    assert.equal(ran.stdout.trim(), "none");
+    await vm.fs.readFile("/etc/hostname");
+  });
+});
+
+test("a command that ends wakes stdin waiting behind it", {
+  skip,
+  timeout: 120_000,
+}, async () => {
+  await withVm(smallKey, smallOptions, async (vm) => {
+    // takes the session's whole stdin room and never reads it
+    const sleeper = vm.exec(["/bin/sh", "-c", "sleep 30"], { stdin: true });
+    const sleeperEnded = sleeper.result.catch(() => undefined);
+    sleeper.write(Buffer.alloc(8 * 1024 * 1024));
+    sleeper.end();
+    await new Promise((r) => setTimeout(r, 1000));
+    const waiting = vm.exec(["/bin/sh", "-c", "wc -c"], { stdin: "data" });
+    await new Promise((r) => setTimeout(r, 300));
+    sleeper.kill("SIGKILL");
+    await sleeperEnded;
+    const result = await Promise.race([
+      waiting.result,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("still waiting")), 10_000),
+      ),
+    ]);
+    assert.equal(result.stdout.trim(), "4");
+  });
+  await closeVm(smallKey);
+});
