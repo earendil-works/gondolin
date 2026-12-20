@@ -2857,7 +2857,7 @@ const STDIN_REFUSALS = new Set([
  * @internal
  */
 export const GUEST_SYNC_SCRIPT =
-  "PATH=/usr/sbin:/usr/bin:/sbin:/bin; sync && { sync -f / 2>/dev/null || sync; }";
+  "PATH=/usr/sbin:/usr/bin:/sbin:/bin; sync || exit 1; e=$(sync -f / 2>&1) && exit 0; case $e in *option*|*sage*) sync ;; *) printf '%s\\n' \"$e\" >&2; exit 1 ;; esac";
 
 /** A failed checkpoint that moved the VM's own disk somewhere */
 export type CheckpointError = Error & {
