@@ -412,6 +412,8 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
     };
     // external <-> internal exec ids
     let map: Arc<Mutex<IdMap>> = Arc::default();
+    // ids of this connection's snapshots not answered yet
+    let snapshot_ids: Arc<Mutex<HashSet<u32>>> = Arc::default();
     let mut client: Option<u32> = None;
     let mut pump: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -444,7 +446,9 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     send_json(error_json("invalid_request", "exec requires a uint32 id", None));
                     continue;
                 };
-                if map.lock().unwrap().0.contains_key(&ext) {
+                if map.lock().unwrap().0.contains_key(&ext)
+                    || snapshot_ids.lock().unwrap().contains(&ext)
+                {
                     // not final: the id names a command that still runs
                     send_json(request_error(
                         "duplicate_id",
@@ -618,6 +622,19 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     send_json(error_json("invalid_request", "snapshot requires a uint32 id", None));
                     continue;
                 };
+                // an id of this connection's running command or snapshot: a
+                // duplicate (not final), before anything else
+                if map.lock().unwrap().0.contains_key(&ext)
+                    || snapshot_ids.lock().unwrap().contains(&ext)
+                {
+                    send_json(request_error(
+                        "duplicate_id",
+                        "request id already in use",
+                        ext,
+                        false,
+                    ));
+                    continue;
+                }
                 let Some(path) = msg["path"].as_str().filter(|p| !p.is_empty()).map(str::to_string)
                 else {
                     send_json(request_error(
@@ -638,8 +655,12 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     continue;
                 };
                 let out = out_tx.clone();
+                snapshot_ids.lock().unwrap().insert(ext);
+                let ids_of_snapshots = snapshot_ids.clone();
                 tokio::spawn(async move {
-                    match snapshot(path).await {
+                    let result = snapshot(path).await;
+                    ids_of_snapshots.lock().unwrap().remove(&ext);
+                    match result {
                         Ok((path, name)) => {
                             let v = gondolin_wire::value!({ "type": "snapshot_response", "id": ext, "path": path, "name": name });
                             let _ = out.send((

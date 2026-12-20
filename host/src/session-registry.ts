@@ -480,6 +480,8 @@ export class SessionIpcServer {
     // Per-client id translation to keep each external channel independent.
     const externalToInternal = new Map<number, number>();
     const internalToExternal = new Map<number, number>();
+    // ids of this connection's snapshots not answered yet
+    const snapshotIds = new Set<number>();
 
     let connection: SandboxConnection | null = null;
 
@@ -592,7 +594,7 @@ export class SessionIpcServer {
         return;
       }
 
-      if (externalToInternal.has(message.id)) {
+      if (externalToInternal.has(message.id) || snapshotIds.has(message.id)) {
         // not final: the id names a command that still runs
         sendError(
           socket,
@@ -691,6 +693,19 @@ export class SessionIpcServer {
         return;
       }
 
+      // an id of this connection's running command or snapshot: a
+      // duplicate (not final), before anything else
+      if (externalToInternal.has(message.id) || snapshotIds.has(message.id)) {
+        sendError(
+          socket,
+          "duplicate_id",
+          "request id already in use",
+          message.id,
+          false,
+        );
+        return;
+      }
+
       if (!message.path || typeof message.path !== "string") {
         sendError(
           socket,
@@ -713,8 +728,10 @@ export class SessionIpcServer {
         return;
       }
 
+      snapshotIds.add(message.id);
       void this.handlers
         .onSnapshot(message)
+        .finally(() => snapshotIds.delete(message.id))
         .then((result) => {
           const response: SnapshotResponseMessage = {
             type: "snapshot_response",
