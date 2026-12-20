@@ -64,6 +64,22 @@ fn set_backing_name(disk: &Path, backing: &Path, format: Format) -> Result<(), S
     Ok(qcow2::set_backing(disk, Some((name, format)))?)
 }
 
+fn refuse_backing_targets(
+    chain: &[PathBuf],
+    dest: &Path,
+    replaces: Option<&Path>,
+) -> Result<(), String> {
+    for target in std::iter::once(dest).chain(replaces) {
+        if chain.iter().any(|b| same_file(b, target)) {
+            return Err(format!(
+                "cannot checkpoint: the root disk is backed by {} (the checkpoint's destination), which the checkpoint would replace",
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Overlay {
     /// Collapses the disk's chain onto its base (see [`Overlay::base`]).
     /// A disk whose chain does not contain the base (an overlay on a
@@ -88,6 +104,30 @@ impl Overlay {
         }
     }
 
+    /// The backing files the disk keeps once collapsed ([`Overlay::collapse`]
+    /// would keep them), without collapsing.
+    fn collapsed_chain(&self) -> Result<Vec<PathBuf>, String> {
+        let chain = qcow2::backing_chain(&self.path)?;
+        if let Some((base, _)) = &self.base
+            && let Ok(canon) = std::fs::canonicalize(base)
+            && let Some(at) = chain.iter().position(|(p, _)| *p == canon)
+        {
+            return Ok(chain[at..].iter().map(|(p, _)| p.clone()).collect());
+        }
+        Ok(match chain.last() {
+            Some((bottom, Format::Raw)) => vec![bottom.clone()],
+            _ => Vec::new(),
+        })
+    }
+
+    /// Refuses a checkpoint destination `dest` (or `replaces`, the file it
+    /// is then moved onto) that the collapsed disk is backed by: the export
+    /// would replace its own backing file. Before the VM is stopped, so a
+    /// mistaken destination keeps it running.
+    pub fn check_destination(&self, dest: &Path, replaces: Option<&Path>) -> Result<(), String> {
+        refuse_backing_targets(&self.collapsed_chain()?, dest, replaces)
+    }
+
     /// Collapses the chain and moves the disk to `dest`, replacing it
     /// atomically (a rename; across filesystems a copy to a temporary file
     /// next to `dest`, synced, then renamed): a local checkpoint export.
@@ -97,14 +137,16 @@ impl Overlay {
     /// Returns the size in `bytes`.
     pub fn export_to(&self, dest: &Path, replaces: Option<&Path>) -> Result<u64, String> {
         self.collapse()?;
-        for target in std::iter::once(dest).chain(replaces) {
-            if qcow2::backing_chain(&self.path)?.iter().any(|(b, _)| same_file(b, target)) {
-                return Err(format!(
-                    "cannot checkpoint: the root disk is backed by {} (the checkpoint's destination), which the checkpoint would replace",
-                    target.display()
-                ));
-            }
+        // a relative backing name would mean another file next to `dest`
+        let relative = qcow2::read_header(&self.path)?
+            .backing_file
+            .is_some_and(|name| !Path::new(&name).is_absolute());
+        if relative && let Some((backing, format)) = qcow2::backing_chain(&self.path)?.first() {
+            set_backing_name(&self.path, backing, *format)?;
         }
+        let chain: Vec<PathBuf> =
+            qcow2::backing_chain(&self.path)?.into_iter().map(|(p, _)| p).collect();
+        refuse_backing_targets(&chain, dest, replaces)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -819,6 +861,8 @@ mod tests {
         vm.root_disk = Some(disk(Some("checkpoint"), &rootfs, "raw"));
         let overlay = prepare(&mut vm, &session, true, Some(&x)).unwrap().unwrap();
         write(&overlay.path, 2, 0x33);
+        // X itself is dropped from the chain by the collapse: allowed
+        overlay.check_destination(&x, None).unwrap();
         overlay.export_to(&x, None).unwrap();
         assert!(!overlay.path.exists());
         assert_eq!(qcow2::backing_path(&x).unwrap(), Some(rootfs.clone()));
@@ -856,6 +900,10 @@ mod tests {
         vm.root_disk = Some(RootDisk { read_only: false, ..disk(None, &d, "qcow2") });
         let overlay = prepare(&mut vm, &session, true, None).unwrap().unwrap();
         let partial = t.0.join(".myroot.raw.partial-1-x");
+        // checked before the VM is stopped as well
+        let err = overlay.check_destination(&partial, Some(&raw)).unwrap_err();
+        assert!(err.contains("is backed by"), "{err}");
+        overlay.check_destination(&t.0.join("elsewhere.qcow2"), None).unwrap();
         let err = overlay.export_to(&partial, Some(&raw)).unwrap_err();
         assert!(err.contains("is backed by"), "{err}");
         assert!(d.exists() && !partial.exists());
@@ -865,6 +913,35 @@ mod tests {
         assert_eq!(std::fs::read(&raw).unwrap(), vec![0x11u8; 4 * 65536]);
         // another destination is fine
         overlay.export_to(&t.0.join("elsewhere.qcow2"), Some(&t.0.join("x.qcow2"))).unwrap();
+    }
+
+    /// A relative backing name means another file once the disk moves to
+    /// another directory: the export writes it absolute first, so a
+    /// checkpoint in another directory under the backing file's name is
+    /// neither backed by itself nor by another file.
+    #[test]
+    fn exports_never_keep_a_relative_backing_name() {
+        let t = TempDir::new("relbacking");
+        let raw = t.0.join("myroot.raw");
+        std::fs::write(&raw, vec![0x11u8; 4 * 65536]).unwrap();
+        let d = t.0.join("d.qcow2");
+        qcow2::create_overlay(&d, "myroot.raw", Format::Raw, None).unwrap();
+        write(&d, 1, 0x22);
+        let session = t.0.join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut vm = crate::tests::test_vm();
+        vm.root_disk = Some(RootDisk { read_only: false, ..disk(None, &d, "qcow2") });
+        let overlay = prepare(&mut vm, &session, true, None).unwrap().unwrap();
+        let newdir = t.0.join("newdir");
+        let dest = newdir.join("myroot.raw");
+        overlay.check_destination(&dest, None).unwrap();
+        overlay.export_to(&dest, None).unwrap();
+        let backing = qcow2::read_header(&dest).unwrap().backing_file.unwrap();
+        assert!(Path::new(&backing).is_absolute(), "{backing}");
+        assert_eq!(qcow2::backing_path(&dest).unwrap(), Some(std::fs::canonicalize(&raw).unwrap()));
+        let got = content(&dest);
+        assert!(got[..65536].iter().all(|&b| b == 0x11));
+        assert!(got[65536..2 * 65536].iter().all(|&b| b == 0x22));
     }
 
     #[test]

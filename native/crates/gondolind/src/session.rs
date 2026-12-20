@@ -266,7 +266,7 @@ pub struct Session {
     pub(crate) limits: Limits,
     base_append: String,
     /// the controller's own root disk, locked while this session runs
-    disk_lock: Option<crate::rootdisk::DiskLock>,
+    pub(crate) disk_lock: Option<crate::rootdisk::DiskLock>,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
     runtime: Option<Runtime>,

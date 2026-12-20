@@ -194,6 +194,18 @@ impl Session {
                     return;
                 }
                 let replaces = Fields::of(&msg.p).text("replaces").map(PathBuf::from);
+                // refused while the VM still runs: a destination the disk is
+                // backed by, an own disk replaced under its path (the export
+                // would move another file)
+                let refused = match (&dest, &self.ckpt.overlay) {
+                    (Some(d), Some(overlay)) => overlay.check_destination(d, replaces.as_deref()),
+                    _ => Ok(()),
+                }
+                .and_then(|()| self.disk_lock.as_ref().map_or(Ok(()), |lock| lock.check()));
+                if let Err(e) = refused {
+                    self.ctl.reply_err(CHECKPOINT_EXPORT, id, "invalid_argument", &e);
+                    return;
+                }
                 let dest = dest.map(|d| (d, replaces));
                 self.ckpt.exported = true;
                 // also wait for a VMM that is already stopping (a restart or
