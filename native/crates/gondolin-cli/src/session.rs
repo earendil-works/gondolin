@@ -20,6 +20,8 @@ pub struct Session {
     /// a snapshot request is being served (the VM stops underneath the
     /// command); cleared when it fails
     snapshotting: Arc<std::sync::atomic::AtomicU8>,
+    /// the session's own stop began: no snapshot is admitted any more
+    stop_requested: std::sync::atomic::AtomicBool,
 }
 
 /// `Session::snapshotting`: no snapshot is being served
@@ -76,18 +78,14 @@ impl Session {
                             admitted: false,
                         });
                     }
-                    vm.checkpoint(&path).await.map_err(|e| {
-                        let _ = snapshotting.compare_exchange(
-                            SNAPSHOT_BUSY,
-                            SNAPSHOT_IDLE,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                        );
-                        registry::SnapshotError {
-                            message: e.message,
-                            recovery_path: e.recovery_path,
-                            admitted: true,
-                        }
+                    // a failure keeps the flag until its answer was
+                    // delivered ([`Session::snapshotted`]): no other
+                    // snapshot is admitted before, so each reported outcome
+                    // is that of the one admitted
+                    vm.checkpoint(&path).await.map_err(|e| registry::SnapshotError {
+                        message: e.message,
+                        recovery_path: e.recovery_path,
+                        admitted: true,
                     })
                 })
             })
@@ -134,14 +132,24 @@ impl Session {
             ipc,
             snapshot_done: tokio::sync::Mutex::new(snapshot_done),
             snapshotting,
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     /// Resolves once an admitted snapshot request was answered: `Ok` when
     /// it was written (it stopped this session), its error when it failed.
+    /// A failed one's answer is out: another snapshot may be admitted now
+    /// (none once the session's stop began).
     pub async fn snapshotted(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
         match self.snapshot_done.lock().await.recv().await {
-            Some(done) => done,
+            Some(Err(e)) => {
+                let next =
+                    if self.stop_requested.load(SeqCst) { SNAPSHOT_REFUSED } else { SNAPSHOT_IDLE };
+                let _ = self.snapshotting.compare_exchange(SNAPSHOT_BUSY, next, SeqCst, SeqCst);
+                Err(e)
+            }
+            Some(Ok(())) => Ok(()),
             None => std::future::pending().await,
         }
     }
@@ -190,6 +198,8 @@ impl Session {
     /// failed before the VM stopped).
     pub fn refuse_snapshots(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
+        // a snapshot being served goes to REFUSED once answered
+        self.stop_requested.store(true, SeqCst);
         self.snapshotting
             .compare_exchange(SNAPSHOT_IDLE, SNAPSHOT_REFUSED, SeqCst, SeqCst)
             .map_or_else(|now| now == SNAPSHOT_REFUSED, |_| true)

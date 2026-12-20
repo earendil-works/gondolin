@@ -2557,7 +2557,9 @@ fi
       answered?: Promise<void>;
     },
   ): Promise<VmCheckpoint> {
-    if (this.checkpointInFlight) {
+    // also until a failed one's session-socket answer is out: one outcome
+    // at a time
+    if (this.checkpointInFlight || this.checkpointAnswered) {
       throw new Error("a checkpoint of this vm is already in progress");
     }
     const run = this.writeCheckpoint(checkpointPath, options);
@@ -2582,13 +2584,19 @@ fi
       return await run;
     } finally {
       this.checkpointInFlight = null;
-      void reported
-        .catch(() => undefined)
-        .then(() => {
-          if (this.checkpointAnswered === reported) {
-            this.checkpointAnswered = null;
-          }
-        });
+      if (!answered) {
+        // no answer to wait for: a retry right after may go
+        if (this.checkpointAnswered === reported)
+          this.checkpointAnswered = null;
+      } else {
+        void reported
+          .catch(() => undefined)
+          .then(() => {
+            if (this.checkpointAnswered === reported) {
+              this.checkpointAnswered = null;
+            }
+          });
+      }
     }
   }
 
