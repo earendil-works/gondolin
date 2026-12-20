@@ -258,7 +258,7 @@ const Daemon = struct {
                     return self.sendError(id, "exec_failed", "failed to execute");
                 };
             },
-            inline .stdin_data, .pty_resize, .exec_window, .exec_signal => |input_tag| {
+            inline .stdin_data, .pty_resize, .exec_window, .exec_signal, .exec_hangup => |input_tag| {
                 const id, const input = parse(env, arena, input_tag) catch
                     return self.sendError(0, "invalid_request", "invalid exec input");
                 const session = self.sessions.get(id) orelse
@@ -273,6 +273,7 @@ const Daemon = struct {
                     .exec_window => session.addOutputCredit(input),
                     .exec_signal => session.signal(input.signal) catch
                         return self.sendError(id, "invalid_request", "invalid signal"),
+                    .exec_hangup => session.hangup(),
                     else => comptime unreachable,
                 }
             },

@@ -195,9 +195,11 @@ export function computeAssetBuildId(input: AssetBuildIdInput): string {
  * What images built by this version support, recorded as
  * `manifest.features`: `vsock`, the guest helpers reach the host over vsock
  * with `gondolin.vsock` (needed by `vmm: "firecracker"`, which has no
- * virtio-serial device)
+ * virtio-serial device); `exec-hangup`, its sandboxd keeps a hung-up exec
+ * until the command's process group is empty and signals a command right
+ * after it started
  */
-export const GUEST_IMAGE_FEATURES = ["vsock"] as const;
+export const GUEST_IMAGE_FEATURES = ["vsock", "exec-hangup"] as const;
 
 export interface AssetManifest {
   /** manifest schema version */

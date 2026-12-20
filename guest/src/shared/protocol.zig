@@ -33,6 +33,7 @@ pub const Tag = enum {
     pty_resize,
     exec_window,
     exec_signal,
+    exec_hangup,
     file_read_request,
     file_write_request,
     file_write_data,
@@ -69,6 +70,7 @@ pub fn Payload(comptime tag: Tag) type {
         .pty_resize => PtyResize,
         .exec_window => ExecWindow,
         .exec_signal => ExecSignal,
+        .exec_hangup => ExecHangup,
         .file_read_request => FileReadRequest,
         .file_write_request => FileWriteRequest,
         .file_write_data => FileWriteData,
@@ -152,6 +154,11 @@ pub const ExecSignal = struct {
     signal: u32,
 };
 
+/// The exec's client went away (guest feature `exec_hangup`): stdin is
+/// closed (not for a pty), its process group gets SIGHUP, and the exec ends
+/// only once its process group is empty (or a SIGKILL ends it).
+pub const ExecHangup = struct {};
+
 pub const FileReadRequest = struct {
     path: []const u8,
     /// base for relative `path`; must be absolute
@@ -212,7 +219,7 @@ pub const StdinWindow = struct {
 
 /// Optional sandboxd features, announced in `vfs_ready` / `vfs_error` so the
 /// host only sends messages this guest understands.
-pub const features: []const []const u8 = &.{"exec_signal"};
+pub const features: []const []const u8 = &.{ "exec_signal", "exec_hangup" };
 
 pub const VfsReady = struct {
     /// optional protocol features of this sandboxd

@@ -468,6 +468,11 @@ pub fn kill(pid: pid_t, sig: SIG) void {
     _ = linux.kill(pid, sig);
 }
 
+/// Whether process group `pgid` has members
+pub fn groupExists(pgid: pid_t) bool {
+    return linux.errno(linux.kill(-pgid, @fromBackingInt(@intCast(0)))) != .SRCH;
+}
+
 /// Signal every process in process group `pgid`; false when no process is
 /// in that group (`ESRCH`)
 pub fn killGroup(pgid: pid_t, sig: SIG) bool {

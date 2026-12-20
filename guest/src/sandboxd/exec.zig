@@ -81,6 +81,9 @@ pub const Session = struct {
     stdin_grant: usize = 0,
     /// raw wait status once the child has been reaped
     status: ?u32 = null,
+    /// the client went away (`exec_hangup`): done only once the process
+    /// group is empty
+    hung_up: bool = false,
     /// pty: monotonic deadline after which the master is closed, in `ms`
     exit_deadline_ms: ?u64 = null,
     /// pty: output bytes still accepted after the child exited
@@ -94,9 +97,13 @@ pub const Session = struct {
     }
 
     /// Whether the session is finished: the child was reaped and all output
-    /// streams reached EOF (or were force-closed).
+    /// streams reached EOF (or were force-closed), and after a hang-up its
+    /// process group is empty (a member that ignores SIGHUP keeps it until
+    /// the SIGKILL; the group's number stays allocated while it has members,
+    /// so it names no other group meanwhile).
     pub fn isDone(self: *const Session) bool {
-        return self.status != null and self.stdout.fd == null and self.stderr.fd == null;
+        if (self.status == null or self.stdout.fd != null or self.stderr.fd != null) return false;
+        return !(self.hung_up and self.pid > 0 and sys.groupExists(self.pid));
     }
 
     pub fn termination(self: *const Session) protocol.ExecResponse {
@@ -250,13 +257,30 @@ pub const Session = struct {
     /// Send `signo` to the command's process group (it is a session leader, so
     /// this also reaches the processes it started). Right after the fork the
     /// child may not have called `setsid` yet, so there is no such group: the
-    /// child itself gets the signal then (it has started nothing yet). Signals
-    /// for a command that is already gone are ignored.
+    /// child itself gets the signal then (it has started nothing yet), but only
+    /// while it is not reaped (its pid could name another process after).
+    /// Signals for a command that is already gone are ignored. A SIGKILL after
+    /// a hang-up also stops reading the command's output: a process outside
+    /// its group that still holds the pipes no longer keeps the exec open.
     pub fn signal(self: *Session, signo: u32) error{InvalidSignal}!void {
         if (signo == 0 or signo > 64) return error.InvalidSignal;
         if (self.pid <= 0) return;
         const sig: sys.SIG = @fromBackingInt(@intCast(signo));
-        if (!sys.killGroup(self.pid, sig)) sys.kill(self.pid, sig);
+        if (!sys.killGroup(self.pid, sig) and self.status == null) sys.kill(self.pid, sig);
+        if (self.hung_up and signo == 9) {
+            self.closeOutput(&self.stdout);
+            self.closeOutput(&self.stderr);
+        }
+    }
+
+    /// The exec's client went away (`exec_hangup`): close its stdin (a pty
+    /// gets no end of input: the hang-up is the terminal convention) and send
+    /// SIGHUP to its process group; the session then lasts until the group is
+    /// empty.
+    pub fn hangup(self: *Session) void {
+        self.hung_up = true;
+        if (!self.pty) self.closeStdin();
+        self.signal(1) catch {};
     }
 
     pub fn resize(self: *Session, size: protocol.PtyResize) void {

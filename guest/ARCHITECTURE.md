@@ -233,6 +233,7 @@ Host → guest:
 | `pty_resize` | `rows` u32; `cols` u32 | resize the pty of exec `id` |
 | `exec_window` | `stdout` u32 (0); `stderr` u32 (0) | add output credit for exec `id` |
 | `exec_signal` | `signal` u32 (1–64) | signal the process group of exec `id` |
+| `exec_hangup` | (empty) | the client of exec `id` went away (feature `exec_hangup`) |
 | `file_read_request` | `path` text; `cwd` text (none); `chunk_size` u32 (0) | stream a guest file to the host |
 | `file_write_request` | `path` text; `cwd` text (none); `truncate` bool (true) | start an upload |
 | `file_write_data` | `data` bytes; `eof` bool (false) | upload chunk for `id` |
@@ -270,7 +271,7 @@ After opening the port `sandboxd` sends exactly one of:
 If the marker file exists but cannot be read, nothing is sent (logged).
 
 Both carry `features`, the optional protocol features of this `sandboxd`
-(currently `["exec_signal"]`); older guests send none, and hosts must not send
+(currently `["exec_signal", "exec_hangup"]`); older guests send none, and hosts must not send
 messages for features the guest did not announce (an unknown message type is
 answered with an id-0 `invalid_request`).
 
@@ -379,10 +380,21 @@ the session.  Messages for that id afterwards get `unknown_id`.
 
 **exec_signal** sends `signal` to the session's process group
 (`kill(-pid, signal)`): the command and everything it started that stayed in
-the group, in both modes.  A group that is already gone is ignored; a signal
-outside 1–64 → `error{id, "invalid_request", "invalid signal"}`; finished
-sessions → `unknown_id`.  The session then completes as usual and reports the
-signal in `exec_response` if it killed the command.
+the group, in both modes.  Right after the fork the group may not exist yet
+(the child has not called `setsid`): then the child itself gets the signal,
+but only while it is not reaped (its pid could name another process
+after).  A group that is already gone is ignored; a signal outside 1–64 →
+`error{id, "invalid_request", "invalid signal"}`; finished sessions →
+`unknown_id`.  The session then completes as usual and reports the signal in
+`exec_response` if it killed the command.  A SIGKILL after an `exec_hangup`
+also closes the session's output pipes.
+
+**exec_hangup** (the exec's client went away) closes the session's stdin
+(not a pty's), sends SIGHUP to its process group and marks it hung up: it
+then completes only once its process group is empty (`kill(-pid, 0)` →
+`ESRCH`; the group's number stays allocated while it has members, so it
+names no other group), so a member that ignores SIGHUP keeps it until the
+host's SIGKILL.
 
 ### 4.5 File operations
 
