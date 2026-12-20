@@ -334,7 +334,11 @@ try {
 Aborting sends `killSignal` (default `SIGKILL`) to the command and every
 process it started (each exec runs in its own session and process group in
 the guest), then rejects the promise with "exec aborted" and stops delivering
-output. An exec that has not started yet is never started.
+output. Until the command really ends, its output is discarded and its
+window handed back, so it is never stuck on a full pipe (a command still
+writing after 16 MiB, its `killSignal` ignored, gets `SIGKILL`); the same
+holds for an exec whose stdin input failed or was refused. An exec that has
+not started yet is never started.
 
 To signal a command without aborting, use `proc.kill(signal)` (default
 `SIGTERM`). The exec then finishes as usual: `result.signal` is set and
@@ -424,9 +428,10 @@ socket) the session hangs the command up, as a terminal going away does:
 
 What ends with it: every process still in the command's process group (also
 one that ignores `SIGHUP`, at the `SIGKILL`; with images before this version
-only while the command itself runs or its group still exists), and whatever
-the command ends itself on `SIGHUP` or end of input. An interactive shell (`bash -i`, what `gondolin attach`
-runs) sends `SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the
+only while the exec still lasts, that is while the command runs or its
+output is still open: a member that keeps neither open is not waited for),
+and whatever the command ends itself on `SIGHUP` or end of input. An
+interactive shell (`bash -i`, what `gondolin attach` runs) sends `SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the
 commands they started. A process that left the group on its own (`setsid`, a
 daemon, a job of a shell that was killed rather than hung up) and is not
 ended by the command keeps running. With a guest image built with this
