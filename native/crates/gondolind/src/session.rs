@@ -95,6 +95,8 @@ pub enum Timer {
     GuestDeadline(u64),
     /// a hung-up exec's grace ran out: (exec id, orphan token)
     OrphanKill(u32, u64),
+    /// a hung-up exec's owed output credit is due: (exec id, orphan token)
+    OrphanDrain(u32, u64),
     /// the guest of this VMM generation should have announced its features
     FeaturesDeadline(u64),
 }
@@ -276,6 +278,9 @@ pub struct Session {
     /// the guest of this boot announced its features (`vfs_ready` or
     /// `vfs_error`); before that a missing feature means "not yet known"
     pub(crate) guest_features_known: bool,
+    /// the features are taken as none because the guest did not announce
+    /// them in time (a late announcement still counts)
+    pub(crate) guest_features_fallback: bool,
 
     pub(crate) x: ExecState,
     pub(crate) f: FileState,
@@ -345,6 +350,7 @@ impl Session {
             vfs_ready: false,
             guest_features: Vec::new(),
             guest_features_known: false,
+            guest_features_fallback: false,
             x: ExecState::default(),
             f: FileState::default(),
             vm: VmState::default(),
@@ -527,6 +533,7 @@ impl Session {
                 Timer::TimeSync(id) => self.time_sync_timeout(id),
                 Timer::GuestDeadline(generation) => self.guest_deadline(generation),
                 Timer::OrphanKill(id, token) => self.orphan_kill(id, token),
+                Timer::OrphanDrain(id, token) => self.orphan_slow_drain(id, token),
                 Timer::FeaturesDeadline(generation) => self.features_deadline(generation),
             },
             Event::Qmp(done) => self.qmp_done(done),
@@ -1259,12 +1266,10 @@ impl Session {
                 self.vfs_ready = false;
                 self.guest_features.clear();
                 self.guest_features_known = false;
+                self.guest_features_fallback = false;
                 self.status = State::Starting;
             }
-            State::Running => {
-                self.status = State::Running;
-                self.schedule_features_deadline();
-            }
+            State::Running => self.status = State::Running,
         }
         self.broadcast_status();
         if self.status == State::Running {
@@ -1285,7 +1290,12 @@ impl Session {
     }
 
     fn handle_guest_message(&mut self, v: Value) {
-        self.vm.guest_seen = true;
+        if !self.vm.guest_seen {
+            // the deadline for its features runs from the guest's first
+            // word, not from the VMM's start (a slow boot is no silent guest)
+            self.vm.guest_seen = true;
+            self.schedule_features_deadline();
+        }
         let f = Fields::of(&v);
         let t = f.text("t").unwrap_or("");
         if t != "exec_output" {
@@ -1330,12 +1340,14 @@ impl Session {
             "vfs_ready" => {
                 self.guest_features = features_of(&p);
                 self.guest_features_known = true;
+                self.guest_features_fallback = false;
                 self.guest_features_announced();
                 self.handle_vfs_ready();
             }
             "vfs_error" => {
                 self.guest_features = features_of(&p);
                 self.guest_features_known = true;
+                self.guest_features_fallback = false;
                 self.guest_features_announced();
                 let message = p.text("message").unwrap_or("").to_string();
                 self.handle_vfs_error(&message);
@@ -1673,8 +1685,6 @@ impl Session {
         child.stop(true);
     }
 
-    /// The guest of `generation` never sent a control message: stop the VM
-    /// and say why (no automatic restart, it would not get further).
     /// Bounds the wait for the guest's features (`vfs_ready`/`vfs_error`):
     /// hang-ups and signals wait for them, and a guest that never sends
     /// either must not hold them forever.
@@ -1699,7 +1709,7 @@ impl Session {
             return;
         }
         let message = format!(
-            "the guest has not announced its features {} s after it started (no vfs_ready or vfs_error): commands whose client goes away only get their stdin closed, and waiting signals are dropped",
+            "the guest has not announced its features {} s after it first spoke (no vfs_ready or vfs_error): commands whose client goes away only get their stdin closed until it does, and waiting signals are dropped",
             FEATURES_DEADLINE.as_secs()
         );
         gondolin_log::warn!("{message}");
@@ -1710,9 +1720,12 @@ impl Session {
         );
         self.guest_features.clear();
         self.guest_features_known = true;
+        self.guest_features_fallback = true;
         self.guest_features_announced();
     }
 
+    /// The guest of `generation` never sent a control message: stop the VM
+    /// and say why (no automatic restart, it would not get further).
     fn guest_deadline(&mut self, generation: u64) {
         if generation != self.vm.generation || self.vm.guest_seen {
             return;

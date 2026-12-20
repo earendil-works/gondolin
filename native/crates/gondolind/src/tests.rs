@@ -1349,3 +1349,91 @@ async fn krun_without_network_refuses_runners_without_no_tsi() {
     h.s.close_vm();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Past the kill tail on a guest without `exec_hangup` the output credit
+/// keeps coming, slowly (a period at a time): an escaped writer no longer
+/// streams at full speed, and once it ends its pipe still empties.
+#[test]
+fn past_the_tail_credit_comes_back_slowly() {
+    let mut h = Harness::new(Limits::default());
+    announce(&mut h, &["exec_signal"]);
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(false))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    let token = h.s.x.orphans.get(&11).unwrap().token;
+    h.s.orphan_kill(11, token);
+    h.s.after_event();
+    h.guest_frames();
+    let output = |h: &mut Harness, n: usize| {
+        h.guest(
+            "exec_output",
+            11,
+            map(vec![("stream", text("stdout")), ("data", Value::Bytes(vec![b'x'; n]))]),
+        );
+        h.guest_frames()
+    };
+    while !output(&mut h, MB as usize).is_empty() {}
+    // used up: nothing at once, but owed
+    assert!(output(&mut h, 3 * MB as usize).is_empty());
+    h.s.orphan_slow_drain(11, token);
+    h.s.after_event();
+    assert_eq!(frame_summary(&h.guest_frames()), vec![format!("window 11 {MB} 0")]);
+    h.s.orphan_slow_drain(11, token + 1); // a stale timer
+    assert!(h.guest_frames().is_empty());
+    h.s.orphan_slow_drain(11, token);
+    h.s.after_event();
+    assert_eq!(frame_summary(&h.guest_frames()), vec![format!("window 11 {MB} 0")]);
+}
+
+/// A guest that announces itself after the deadline still gets the hang-up
+/// it can do (and the grace), for orphans hung up meanwhile as far as a
+/// guest without features could be.
+#[test]
+fn a_late_announcement_hangs_up_again() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.exec(1, 11, vec![("stdin", Value::Bool(true))]);
+    h.guest_frames();
+    h.msg("client_close", 0, map(vec![("client", int(1))]));
+    h.guest_frames();
+    h.s.vm.state = Some(gondolin_proto::session::State::Running);
+    let generation = h.s.vm.generation;
+    h.s.features_deadline(generation);
+    h.s.after_event();
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["eof 11 true"]);
+    h.controller_frames();
+    announce(&mut h, &["exec_signal", "exec_hangup"]);
+    assert_eq!(frame_summary(&h.guest_frames()), vec!["exec_hangup 11"]);
+}
+
+/// Signals past the queue's bound are refused visibly (not final); a
+/// command the daemon does not know is final; a duplicate id is a
+/// duplicate before anything else is checked.
+#[test]
+fn signal_overflow_unknown_ids_and_duplicates() {
+    let mut h = Harness::new(Limits::default());
+    h.open(1);
+    h.exec(1, 12, vec![]);
+    h.guest_frames();
+    h.controller_frames();
+    for _ in 0..33 {
+        signal(&mut h, 1, 12, 18);
+    }
+    let frames = h.controller_frames();
+    let refused: Vec<_> = frames
+        .iter()
+        .filter(|f| f.t == "client_error")
+        .map(|f| Fields::of(&f.p))
+        .map(|f| (f.text("code").unwrap_or("").to_string(), f.bool("final")))
+        .collect();
+    assert_eq!(refused, vec![("signal_queue_full".to_string(), Some(false))]);
+    h.stdin(1, 99, b"x", false);
+    let frames = h.controller_frames();
+    let e = frames.iter().find(|f| f.t == "client_error").map(|f| Fields::of(&f.p)).unwrap();
+    assert_eq!((e.text("code"), e.bool("final")), (Some("unknown_id"), Some(true)));
+    h.exec(1, 12, vec![("cmd", text(""))]);
+    let frames = h.controller_frames();
+    let e = frames.iter().find(|f| f.t == "client_error").map(|f| Fields::of(&f.p)).unwrap();
+    assert_eq!((e.text("code"), e.bool("final")), (Some("duplicate_id"), Some(false)));
+}

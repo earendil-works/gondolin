@@ -678,10 +678,12 @@ otherwise the daemon sends the stdin end and SIGHUP; SIGKILL after 1.5 s if
 the guest has not reported their end, never before the exec's hang-up went
 out; their output is dropped with its credit handed back, about 16 MiB until
 the SIGKILL, then none with `exec_hangup` (sandboxd closes the pipes) and
-another 16 MiB tail without it (sandboxd keeps reading); before the guest of
-a boot announced its features (`vfs_ready`/`vfs_error`, given up after 30 s
-of running) hang-ups and signals wait for them, signals in order; execs keep
-their ids until they finish). `client_error.final` says whether an error ends
+another 16 MiB tail without it (sandboxd keeps reading), then 1 MiB per
+second; before the guest of a boot announced its features
+(`vfs_ready`/`vfs_error`, given up 30 s after its first message, redone if
+they come later) hang-ups and signals wait for them, signals in order (32
+per exec), the grace from the hang-up's dispatch; execs keep their ids until
+they finish). `client_error.final` says whether an error ends
 its exec (a refused control message and `duplicate_id` do not); `hello`
 lists `exec.final_errors`. Daemon → controller: `client_status { client,
 state }`, `client_error { client, id?, code, message }`, `client_closed {
