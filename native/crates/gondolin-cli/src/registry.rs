@@ -453,17 +453,20 @@ fn request_error(code: &str, message: &str, id: u32, terminal: bool) -> Json {
 /// external → internal and internal → external exec ids
 type IdMap = (HashMap<u32, u32>, HashMap<u32, u32>);
 
-/// How long an admitted snapshot's answer may wait for its client to read
-/// it (behind output it has not read) before it counts as delivered and the
-/// connection is dropped: a stalled client never holds up the stop
+/// How long a snapshot's answer may wait for its client to read it (behind
+/// output it has not read) before it counts as delivered and the connection
+/// is dropped: a stalled client never holds up the stop, nor keeps its
+/// commands after a refusal
 pub const SNAPSHOT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// An admitted snapshot's outcome, reported to `snapshot_done` once: when
-/// its answer was written, or its connection failed or timed out
-type SnapshotOutcome = Arc<Mutex<Option<Result<(), String>>>>;
+/// A snapshot answer not delivered yet (`Some`), with an admitted
+/// snapshot's outcome to report to `snapshot_done` once (`Some(Some(_))`; a
+/// refusal reports nothing): when its answer was written, or its connection
+/// failed or timed out
+type SnapshotOutcome = Arc<Mutex<Option<Option<Result<(), String>>>>>;
 
 fn report_snapshot(outcome: &SnapshotOutcome, done: &mpsc::UnboundedSender<Result<(), String>>) {
-    if let Some(result) = outcome.lock().unwrap().take() {
+    if let Some(Some(result)) = outcome.lock().unwrap().take() {
         let _ = done.send(result);
     }
 }
@@ -803,11 +806,8 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                             (v, e.admitted.then(|| Err(e.message.clone())))
                         }
                     };
-                    let Some(done) = done else {
-                        let _ =
-                            out.send((0, gondolin_wire::json::to_string(&v).into_bytes(), None));
-                        return;
-                    };
+                    // a refusal reports no outcome, but gets the same
+                    // delivery deadline
                     let outcome: SnapshotOutcome = Arc::new(Mutex::new(Some(done)));
                     let _ = out.send((
                         0,
