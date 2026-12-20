@@ -30,7 +30,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// [`START_TIMEOUT`], or `$GONDOLIN_START_TIMEOUT_MS` (as the node engine's
 /// VM honours it; slow hosts such as nested virtualization need more).
-fn start_timeout() -> Duration {
+pub(crate) fn start_timeout() -> Duration {
     std::env::var("GONDOLIN_START_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())

@@ -44,11 +44,25 @@ impl Session {
         label: String,
         cancel: impl std::future::Future<Output = String>,
     ) -> Result<Session, String> {
-        let mut cancel = Box::pin(cancel);
+        // the start timeout bounds the registry cleanup below too
+        let timeout = crate::vm::start_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let bounded = async move {
+            use gondolind::util::{Either, select2};
+            match select2(Box::pin(cancel), Box::pin(tokio::time::sleep_until(deadline))).await {
+                Either::Left(why) => why,
+                Either::Right(()) => format!(
+                    "vm startup timed out after {}ms while waiting for guest readiness",
+                    timeout.as_millis()
+                ),
+            }
+        };
+        let mut cancel = Box::pin(bounded);
         let vm = Vm::start_until(prepared, &mut cancel).await?;
         let id = crate::util::uuid_v4();
         // still part of the start (a registry with many entries takes a
-        // while): a cancel ends it before anything is published
+        // while): a cancel or the start timeout ends it before anything is
+        // published
         if let gondolind::util::Either::Right(why) =
             gondolind::util::select2(Box::pin(registry::gc()), cancel.as_mut()).await
         {
