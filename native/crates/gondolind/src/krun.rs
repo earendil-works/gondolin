@@ -81,9 +81,12 @@ pub fn check_network_isolation(
 }
 
 /// Optional features of the runner binary, one per line of
-/// `--capabilities` (none for runners without that option). Answers are
-/// cached in memory per binary (path, size, mtime); a failed probe is not
-/// (it says nothing lasting about the binary). Blocking.
+/// `--capabilities` (none for runners without that option). Complete
+/// answers are cached in memory per binary (path, size, mtime); a failed
+/// probe (timeout, signal, an unexpected exit status) is an error and is
+/// not cached, nor is an answer read incompletely (output past the limit,
+/// a read error, a process still holding the output after the runner
+/// exited), which counts for this start only. Blocking.
 pub fn runner_capabilities(runner: &str) -> Result<Vec<String>, String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -103,8 +106,10 @@ pub fn runner_capabilities(runner: &str) -> Result<Vec<String>, String> {
         return Ok(caps.clone());
     }
     match probe_capabilities(&resolved, CAPABILITIES_TIMEOUT) {
-        Ok(caps) => {
-            cache.lock().unwrap().insert(key, caps.clone());
+        Ok(Probed { caps, complete }) => {
+            if complete {
+                cache.lock().unwrap().insert(key, caps.clone());
+            }
             Ok(caps)
         }
         Err(e) => {
@@ -122,77 +127,159 @@ const CAPABILITIES_MAX_BYTES: usize = 64 * 1024;
 /// process it left may hold the pipe open)
 const CAPABILITIES_DRAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// A runner's answer to `--capabilities`.
+struct Probed {
+    caps: Vec<String>,
+    /// all of its output was read (else it counts for this start only)
+    complete: bool,
+}
+
+/// What a reader thread collected from a pipe.
+#[derive(Default)]
+struct Collected {
+    bytes: Vec<u8>,
+    /// more than the limit was written
+    overflow: bool,
+    /// the pipe failed before its end
+    failed: bool,
+}
+
+/// Reads `pipe` (at most `limit` bytes kept) on a thread; `done` is told
+/// at the pipe's end.
+fn collect(
+    mut pipe: impl std::io::Read + Send + 'static,
+    limit: usize,
+    done: Option<std::sync::mpsc::Sender<()>>,
+) -> std::sync::Arc<std::sync::Mutex<Collected>> {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Collected::default()));
+    let shared = out.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut out = shared.lock().unwrap();
+                    let room = limit.saturating_sub(out.bytes.len());
+                    out.overflow |= n > room;
+                    out.bytes.extend_from_slice(&buf[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    shared.lock().unwrap().failed = true;
+                    break;
+                }
+            }
+        }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+    });
+    out
+}
+
 /// Runs `runner --capabilities` in a process group of its own, reading its
 /// output while it runs. One deadline covers its exit and its output; the
 /// group is killed when the deadline passes or a process of it still holds
-/// the output after the runner exited.
-fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Vec<String>, String> {
-    use std::io::Read;
+/// the output after the runner exited (the runner's own output is all in
+/// the pipe by then, but the answer is not cached). Exit status 0 is an
+/// answer; runners before `--capabilities` exit 1 with their usage on
+/// stderr, which means none; anything else (a signal, another status) is
+/// an error.
+fn probe_capabilities(runner: &Path, timeout: std::time::Duration) -> Result<Probed, String> {
     use std::os::unix::process::CommandExt;
-    use std::sync::{Arc, Mutex};
     let mut child = std::process::Command::new(runner)
         .arg("--capabilities")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot run --capabilities: {e}"))?;
-    let pgid = child.id() as i32;
+    let pid = child.id() as i32;
+    // the group is signalled only while the runner is not reaped: its pid,
+    // and so the group's number, cannot name another process before
     let kill_group = || {
         // SAFETY: signals the probe's own process group
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     };
-    let output = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    if let Some(mut stdout) = child.stdout.take() {
-        let output = output.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let mut out = output.lock().unwrap();
-                        let room = CAPABILITIES_MAX_BYTES.saturating_sub(out.len());
-                        out.extend_from_slice(&buf[..n.min(room)]);
-                    }
-                }
-            }
-            let _ = done_tx.send(());
-        });
-    }
+    let stdout = child.stdout.take().map(|p| collect(p, CAPABILITIES_MAX_BYTES, Some(done_tx)));
+    let stderr = child.stderr.take().map(|p| collect(p, 4096, None));
     let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
+    // waits for the runner's exit without reaping it (`WNOWAIT`)
+    let exited = || -> Result<bool, std::io::Error> {
+        // SAFETY: waitid on our own child with a zeroed siginfo to fill
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: filled in by waitid (zero when the child still runs)
+        Ok(unsafe { info.si_pid() } != 0)
+    };
+    loop {
+        match exited() {
+            Ok(true) => break,
+            Ok(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Ok(None) => {
+            Ok(false) => {
                 kill_group();
                 let _ = child.wait();
                 return Err(format!("--capabilities took longer than {}s", timeout.as_secs()));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 kill_group();
+                let _ = child.wait();
                 return Err(format!("--capabilities failed: {e}"));
             }
         }
-    };
+    }
     let drain =
         deadline.saturating_duration_since(std::time::Instant::now()).min(CAPABILITIES_DRAIN);
+    let mut complete = true;
     if done_rx.recv_timeout(drain).is_err() {
         // something the runner started still holds its output: what it
-        // printed is all there is
+        // printed is in the pipe; its group goes (the runner is a zombie
+        // until reaped below, so the group's number is still ours)
         kill_group();
+        complete = false;
     }
-    if !status.success() {
-        // runners before `--capabilities` exit with their usage
-        return Ok(Vec::new());
+    let status = child.wait().map_err(|e| format!("--capabilities failed: {e}"))?;
+    let (out, overflow, failed) = match &stdout {
+        Some(o) => {
+            let o = o.lock().unwrap();
+            (String::from_utf8_lossy(&o.bytes).into_owned(), o.overflow, o.failed)
+        }
+        None => (String::new(), false, true),
+    };
+    complete &= !overflow && !failed;
+    match status.code() {
+        Some(0) => Ok(Probed { caps: parse_capabilities(&out), complete }),
+        Some(1)
+            if stderr.as_ref().is_some_and(|e| {
+                String::from_utf8_lossy(&e.lock().unwrap().bytes).contains("usage:")
+            }) =>
+        {
+            // a runner before `--capabilities`
+            Ok(Probed { caps: Vec::new(), complete })
+        }
+        Some(code) => Err(format!("--capabilities exited with status {code}")),
+        None => {
+            use std::os::unix::process::ExitStatusExt;
+            let signal = status.signal().unwrap_or(0);
+            Err(format!("--capabilities was ended by signal {signal}"))
+        }
     }
-    let out = output.lock().unwrap();
-    Ok(parse_capabilities(&String::from_utf8_lossy(&out)))
 }
 
 fn parse_capabilities(text: &str) -> Vec<String> {
@@ -336,16 +423,23 @@ pub(crate) mod tests {
         assert!(runner_capabilities("/nonexistent/gondolin-krun-runner").is_err());
     }
 
-    /// A script in `dir`, written under another name and renamed: a file
-    /// still open for writing cannot be executed (ETXTBSY when another test
-    /// thread forks meanwhile)
+    /// A script in `dir`, written by a child process: a file open for
+    /// writing cannot be executed (ETXTBSY), and a descriptor of this
+    /// process would be inherited by every child another test thread forks
+    /// meanwhile, keeping it open past our own close.
     pub(crate) fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = dir.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        use std::io::Write;
         let path = dir.join(name);
-        std::fs::rename(&tmp, &path).unwrap();
+        let mut sh = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"cat > "$1.tmp" && chmod 755 "$1.tmp" && mv "$1.tmp" "$1""#)
+            .arg("sh")
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}").as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
         path
     }
 
@@ -356,21 +450,55 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let slow = write_script(&dir, "slow-runner", "sleep 30\n");
         let fine = write_script(&dir, "runner", "echo virtiofs-socket\necho no-tsi\n");
-        let old = write_script(&dir, "old-runner", "echo usage >&2\nexit 1\n");
+        // runners before `--capabilities` (0.1): their usage, status 1
+        let old = write_script(
+            &dir,
+            "old-runner",
+            "echo 'usage: gondolin-krun-runner --config <path>' >&2\nexit 1\n",
+        );
         // answers and exits, but a process it left holds the output open
-        let lingering = write_script(&dir, "lingering-runner", "sleep 30 &\necho no-tsi\nexit 0\n");
+        let lingering = write_script(
+            &dir,
+            "lingering-runner",
+            &format!(
+                "sleep 30 &\necho $! > {}/lingering.pid\necho no-tsi\nexit 0\n",
+                dir.display()
+            ),
+        );
+        let temporary = write_script(&dir, "tempfail-runner", "echo no-tsi\nexit 75\n");
+        let killed = write_script(&dir, "killed-runner", "kill -TERM $$\n");
+        let big = write_script(
+            &dir,
+            "big-runner",
+            "head -c 300000 /dev/zero | tr '\\000' x\necho\necho no-tsi\n",
+        );
         let started = std::time::Instant::now();
-        let err = probe_capabilities(&slow, std::time::Duration::from_millis(200)).unwrap_err();
+        let err = probe_capabilities(&slow, std::time::Duration::from_millis(200)).err().unwrap();
         assert!(err.contains("longer than"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(
-            probe_capabilities(&fine, CAPABILITIES_TIMEOUT).unwrap(),
-            vec!["virtiofs-socket", "no-tsi"]
-        );
-        assert!(probe_capabilities(&old, CAPABILITIES_TIMEOUT).unwrap().is_empty());
+        let ok = probe_capabilities(&fine, CAPABILITIES_TIMEOUT).unwrap();
+        assert_eq!(ok.caps, vec!["virtiofs-socket", "no-tsi"]);
+        assert!(ok.complete);
+        let old = probe_capabilities(&old, CAPABILITIES_TIMEOUT).unwrap();
+        assert!(old.caps.is_empty() && old.complete, "an old runner's answer: none");
         let started = std::time::Instant::now();
-        assert_eq!(probe_capabilities(&lingering, CAPABILITIES_TIMEOUT).unwrap(), vec!["no-tsi"]);
+        let held = probe_capabilities(&lingering, CAPABILITIES_TIMEOUT).unwrap();
+        assert_eq!(held.caps, vec!["no-tsi"]);
+        assert!(!held.complete, "not cached: output still held");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        // the process it left (in its group) is gone
+        let left: i32 =
+            std::fs::read_to_string(dir.join("lingering.pid")).unwrap().trim().parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // SAFETY: probing a pid; it was ours and is reaped by init when gone
+        assert_ne!(unsafe { libc::kill(left, 0) }, 0, "the lingering child was killed");
+        // failures are errors (not "none"), so they are never cached
+        let err = probe_capabilities(&temporary, CAPABILITIES_TIMEOUT).err().unwrap();
+        assert!(err.contains("status 75"), "{err}");
+        let err = probe_capabilities(&killed, CAPABILITIES_TIMEOUT).err().unwrap();
+        assert!(err.contains("signal 15"), "{err}");
+        let big = probe_capabilities(&big, CAPABILITIES_TIMEOUT).unwrap();
+        assert!(!big.complete, "past the limit: not cached");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -379,6 +507,32 @@ pub(crate) mod tests {
         let p = Path::new("/s/krun-1.json");
         assert_eq!(runner_args(p, false), vec!["--config-no-tsi", "/s/krun-1.json"]);
         assert_eq!(runner_args(p, true), vec!["--config", "/s/krun-1.json"]);
+    }
+
+    /// Only complete answers are remembered: a failed probe and one read
+    /// incompletely are asked again next time.
+    #[test]
+    fn only_complete_answers_are_cached() {
+        let dir = std::env::temp_dir().join(format!("gondolind-krun-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = dir.join("count");
+        let runner = write_script(
+            &dir,
+            "runner",
+            &format!(
+                "n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}\n\
+                 case $n in 1) exit 75;; 2) sleep 5 & echo no-tsi;; *) echo answer-$n;; esac\n",
+                c = count.display()
+            ),
+        );
+        let runner = runner.to_str().unwrap();
+        assert!(runner_capabilities(runner).is_err());
+        assert_eq!(runner_capabilities(runner).unwrap(), vec!["no-tsi"]);
+        assert_eq!(runner_capabilities(runner).unwrap(), vec!["answer-3"]);
+        assert_eq!(runner_capabilities(runner).unwrap(), vec!["answer-3"], "cached");
+        assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

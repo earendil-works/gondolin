@@ -120,6 +120,9 @@ impl Drop for SocketDir {
     }
 }
 
+/// A krun runner's capabilities as probed (`krun::runner_capabilities`).
+type ProbedCaps = Result<Vec<String>, String>;
+
 /// Resources that exist between `start` and shutdown.
 struct Runtime {
     chardevs: ChardevPaths,
@@ -130,6 +133,10 @@ struct Runtime {
     qmp_path: Option<PathBuf>,
     /// vhost-user-fs device served by the daemon
     virtiofs: Option<VirtioFsRuntime>,
+    /// the krun runner's capabilities as probed for the virtio-fs setup of
+    /// this start, taken by its first boot (a failed probe is not cached
+    /// and must not cost two timeouts in one start)
+    krun_caps: Option<ProbedCaps>,
     /// the fs channel's handler (its `timing` statistics)
     fs_handler: Arc<crate::vfs_port::FsPortHandler>,
     /// Firecracker: the network namespace holding the guest NIC's tap (gone,
@@ -248,9 +255,6 @@ pub struct Session {
     debug: HashSet<String>,
     pub(crate) limits: Limits,
     base_append: String,
-    /// the krun runner's capabilities as probed for this start's virtio-fs
-    /// setup, taken by the boot that follows
-    krun_caps: std::cell::RefCell<Option<Result<Vec<String>, String>>>,
     vfs: Option<Arc<dyn VfsBackend>>,
     net: NetSetup,
     runtime: Option<Runtime>,
@@ -321,7 +325,6 @@ impl Session {
             debug: HashSet::new(),
             limits,
             base_append: String::new(),
-            krun_caps: Default::default(),
             vfs: None,
             net: NetSetup::None,
             runtime: None,
@@ -882,7 +885,7 @@ impl Session {
             _ => (None, None),
         };
         let qmp_path = self.idle.enabled().then(|| path("qmp.sock"));
-        let virtiofs = self.setup_virtiofs(&path("virtiofs.sock"))?;
+        let (virtiofs, krun_caps) = self.setup_virtiofs(&path("virtiofs.sock"))?;
         self.runtime = Some(Runtime {
             chardevs,
             ports,
@@ -890,6 +893,7 @@ impl Session {
             netdev_task,
             qmp_path,
             virtiofs,
+            krun_caps,
             fs_handler,
             #[cfg(target_os = "linux")]
             tap,
@@ -905,12 +909,16 @@ impl Session {
 
     /// Serves the VFS over virtio-fs when the backend offers it and the QEMU
     /// binary supports vhost-user-fs with shared RAM; otherwise the guest
-    /// keeps using sandboxfs over virtio-serial.
-    fn setup_virtiofs(&self, sock: &std::path::Path) -> Result<Option<VirtioFsRuntime>, String> {
+    /// keeps using sandboxfs over virtio-serial. On krun also the runner's
+    /// capabilities, when they were probed.
+    fn setup_virtiofs(
+        &self,
+        sock: &std::path::Path,
+    ) -> Result<(Option<VirtioFsRuntime>, Option<ProbedCaps>), String> {
         let Some(service) = self.vfs.as_ref().and_then(|v| v.virtio_fs()) else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let Some(cfg) = self.configured.as_ref() else { return Ok(None) };
+        let Some(cfg) = self.configured.as_ref() else { return Ok((None, None)) };
         if crate::firecracker::is_firecracker(&cfg.vm) {
             // Firecracker has no virtio-fs device: sandboxfs over vsock
             let message = "virtio-fs unavailable with vmm=firecracker; using sandboxfs";
@@ -919,14 +927,11 @@ impl Session {
             } else {
                 gondolin_log::debug!("{message}");
             }
-            return Ok(None);
+            return Ok((None, None));
         }
         if qemu::is_krun(&cfg.vm) {
             let runner = crate::krun::runner_path(&cfg.vm);
             let caps = crate::krun::runner_capabilities(&runner);
-            // the boot right after reuses this answer (a failed probe is
-            // not cached, and must not cost two timeouts in one start)
-            self.krun_caps.replace(Some(caps.clone()));
             if !caps.as_ref().is_ok_and(|c| c.iter().any(|c| c == crate::krun::CAP_VIRTIOFS_SOCKET))
             {
                 let why = match &caps {
@@ -941,18 +946,15 @@ impl Session {
                 } else {
                     self.emit_debug("vfs", message);
                 }
-                return Ok(None);
+                return Ok((None, Some(caps)));
             }
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             spawn_virtiofs(sock, service.clone(), true, stop.clone())
                 .map_err(|e| format!("cannot listen on the virtio-fs socket: {e}"))?;
             self.emit_debug("vfs", "serving the VFS over virtio-fs (krun)");
-            return Ok(Some(VirtioFsRuntime {
-                path: sock.to_path_buf(),
-                queues: 1,
-                memory_backend: "",
-                stop,
-            }));
+            let device =
+                VirtioFsRuntime { path: sock.to_path_buf(), queues: 1, memory_backend: "", stop };
+            return Ok((Some(device), Some(caps)));
         }
         let vm = &cfg.vm;
         let target_arch = qemu::detect_target_arch(&vm.qemu_path, &self.host);
@@ -976,18 +978,19 @@ impl Session {
             } else {
                 self.emit_debug("vfs", message);
             }
-            return Ok(None);
+            return Ok((None, None));
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         spawn_virtiofs(sock, service.clone(), false, stop.clone())
             .map_err(|e| format!("cannot listen on the virtio-fs socket: {e}"))?;
         self.emit_debug("vfs", "serving the VFS over virtio-fs");
-        Ok(Some(VirtioFsRuntime {
+        let device = VirtioFsRuntime {
             path: sock.to_path_buf(),
             queues: (vm.cpus as usize).clamp(1, service.request_queues()),
             memory_backend: support.memory_backend.unwrap_or("memory-backend-memfd"),
             stop,
-        }))
+        };
+        Ok((Some(device), None))
     }
 
     fn handle_shutdown(&mut self, id: u64) {
@@ -1397,6 +1400,8 @@ impl Session {
         let generation = self.vm.generation;
         #[cfg(target_os = "linux")]
         self.restart_frames(generation);
+        // the first boot of a start reuses the start's probe
+        let probed_caps = self.runtime.as_mut().and_then(|rt| rt.krun_caps.take());
         let cfg = self.configured.as_ref().unwrap();
         let rt = self.runtime.as_ref().unwrap();
         let net_socket = match &self.net {
@@ -1488,10 +1493,8 @@ impl Session {
             let has_net_device = net_socket.is_some();
             if !has_net_device {
                 // a friendly refusal; `--config-no-tsi` below is what holds
-                let caps = self
-                    .krun_caps
-                    .take()
-                    .unwrap_or_else(|| crate::krun::runner_capabilities(&program));
+                let caps =
+                    probed_caps.unwrap_or_else(|| crate::krun::runner_capabilities(&program));
                 crate::krun::check_network_isolation(&program, &caps).map_err(StartError::Fatal)?;
             }
             let path = rt.dir.0.join(format!("krun-{generation}.json"));
