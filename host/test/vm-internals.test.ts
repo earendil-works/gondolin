@@ -898,8 +898,10 @@ test("vm internals: exec signals wait for the request and abort sends killSignal
     (vm as any).markSessionReady((vm as any).sessions.get(aborted.id));
     ac.abort();
     await assert.rejects(aborted.result, /exec aborted/);
+    // the signal, then its output window handed back (drained until it ends)
     assert.deepEqual(sent, [
       { type: "exec_signal", id: aborted.id, signal: 9 },
+      { type: "exec_window", id: aborted.id, stdout: 262144, stderr: 262144 },
     ]);
     assert.equal(aborted.kill(), false);
 
@@ -913,7 +915,7 @@ test("vm internals: exec signals wait for the request and abort sends killSignal
     (vm as any).markSessionReady((vm as any).sessions.get(term.id));
     ac2.abort();
     await assert.rejects(term.result, /exec aborted/);
-    assert.deepEqual(sent, [{ type: "exec_signal", id: term.id, signal: 10 }]);
+    assert.deepEqual(sent[0], { type: "exec_signal", id: term.id, signal: 10 });
     assert.throws(
       () => vm.exec("true", { killSignal: "SIGNOPE" as any }),
       /unknown signal/,
@@ -1280,6 +1282,89 @@ test("vm internals: stdin the server refuses fails the exec and kills the comman
       false,
     );
     assert.equal((await other).exitCode, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test("vm internals: an exec ended here is drained until it ends there", async () => {
+  const { vm, cleanup } = makeVm({ autoStart: true, vfs: null });
+  try {
+    const sent: any[] = [];
+    let onMessage: ((data: any, isBinary: boolean) => void) | null = null;
+    (vm as any).server = {
+      start: async () => {},
+      connect: (m: any) => {
+        onMessage = m;
+        return { send: (msg: any) => sent.push(msg), close: () => {} };
+      },
+    };
+    await (vm as any).ensureConnection();
+    (vm as any).ensureVmmAvailable = () => {};
+    (vm as any).ensureRunning = async () => {};
+    (vm as any).ensureVfsReady = async () => {};
+    (vm as any).ensureSessionIpc = async () => {};
+    const output = (id: number, bytes: number) => {
+      const frame = Buffer.alloc(5 + bytes);
+      frame.writeUInt8(1, 0);
+      frame.writeUInt32BE(id, 1);
+      onMessage!(frame, true);
+    };
+    const windows = (id: number) =>
+      sent.filter((m) => m.type === "exec_window" && m.id === id);
+
+    // aborted with its output window full: the window is handed back and
+    // every later output byte too, its stdin ends, until its response
+    const ac = new AbortController();
+    const proc = vm.exec(["cat"], { stdin: true, signal: ac.signal });
+    const aborted = proc.result.catch((e: Error) => e.message);
+    await new Promise((r) => setTimeout(r, 10));
+    const first = sent.filter((m) => m.type === "exec").at(-1);
+    proc.write(Buffer.alloc(4096));
+    ac.abort();
+    assert.equal(String(await aborted), "exec aborted");
+    assert.ok(windows(first.id).length >= 1, JSON.stringify(sent));
+    assert.ok(
+      sent.some((m) => m.type === "stdin" && m.id === first.id && m.eof),
+    );
+    const before = windows(first.id).length;
+    output(first.id, 1000);
+    assert.equal(windows(first.id).length, before + 1);
+    assert.equal(windows(first.id).at(-1).stdout, 1000);
+    assert.ok((vm as any).stdinInFlightTotal > 0, "its stdin stays charged");
+    onMessage!(
+      JSON.stringify({ type: "exec_response", id: first.id, exit_code: 137 }),
+      false,
+    );
+    assert.equal((vm as any).stdinInFlightTotal, 0);
+    output(first.id, 1000);
+    assert.equal(windows(first.id).length, before + 1, "no longer drained");
+
+    // stdin refused under output pressure: drained too, released at its end
+    const second = vm.exec(["yes"], { stdin: true });
+    const refused = second.result.catch((e: Error) => e.message);
+    await new Promise((r) => setTimeout(r, 10));
+    const exec = sent.filter((m) => m.type === "exec").at(-1);
+    second.write(Buffer.alloc(4096));
+    onMessage!(
+      JSON.stringify({
+        type: "error",
+        id: exec.id,
+        code: "payload_too_large",
+        message: "total queued stdin exceeds limit",
+        final: false,
+      }),
+      false,
+    );
+    assert.match(String(await refused), /stdin was refused/);
+    output(exec.id, 8192);
+    assert.equal(windows(exec.id).at(-1).stdout, 8192);
+    onMessage!(
+      JSON.stringify({ type: "exec_response", id: exec.id, exit_code: 137 }),
+      false,
+    );
+    assert.equal((vm as any).stdinInFlightTotal, 0);
+    assert.equal((vm as any).drainingExecs.size, 0);
   } finally {
     cleanup();
   }

@@ -220,3 +220,41 @@ test("a command that ends wakes stdin waiting behind it", {
   });
   await closeVm(smallKey);
 });
+
+test("cancelled bidirectional commands neither hold file operations nor exec slots", {
+  skip,
+  timeout: 240_000,
+}, async () => {
+  await withVm(vmKey, vmOptions, async (vm) => {
+    // more than the session's 64 exec slots: each must end in the guest
+    for (let i = 0; i < 80; i++) {
+      const ac = new AbortController();
+      const proc = vm.exec(["cat"], {
+        stdin: Buffer.alloc(8 << 20),
+        signal: ac.signal,
+      });
+      const ended = proc.result.catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 17));
+      ac.abort();
+      await ended;
+    }
+    // and a failed input, its command's output pending
+    async function* failing() {
+      yield Buffer.alloc(8 << 20);
+      throw new Error("producer failed");
+    }
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(
+        vm.exec(["cat"], { stdin: failing() }).result,
+        /producer failed/,
+      );
+    }
+    const text = await Promise.race([
+      vm.fs.readFile("/etc/hostname", { encoding: "utf8" }),
+      new Promise<string>((r) => setTimeout(() => r("timed out"), 10_000)),
+    ]);
+    assert.notEqual(text, "timed out", "file operations are held");
+    const plain = await vm.exec(["/bin/echo", "ok"]);
+    assert.equal(plain.stdout, "ok\n");
+  });
+});

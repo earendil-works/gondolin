@@ -1617,7 +1617,13 @@ fi
       const id = this.nextId;
       this.nextId = this.nextId + 1;
       if (this.nextId > MAX_REQUEST_ID) this.nextId = 1;
-      if (!this.sessions.has(id) && !this.retiredStdin.has(id)) return id;
+      if (
+        !this.sessions.has(id) &&
+        !this.retiredStdin.has(id) &&
+        !this.drainingExecs.has(id)
+      ) {
+        return id;
+      }
     }
     throw new Error("no available request ids");
   }
@@ -1677,6 +1683,23 @@ fi
   private removeSession(session: ExecSession, serverDone = false): boolean {
     if (this.sessions.get(session.id) !== session) return false;
     this.sessions.delete(session.id);
+    if (!serverDone && session.requestReady) {
+      // ended here (an abort, a failed input), still running there: its
+      // output is discarded and its credit handed back until it ends, or
+      // a full window would keep it (and the VM's file operations, and its
+      // exec slot) busy for good
+      this.drainingExecs.set(session.id, { discarded: 0, killed: false });
+      this.grantOutput(session.id, session.windowBytes, session.windowBytes);
+      // and no input waits for the rest (a signal that missed it on an
+      // older image): its stdin ends (a second end is ignored)
+      if (session.stdinEnabled) {
+        try {
+          this.sendJson({ type: "stdin", id: session.id, eof: true });
+        } catch {
+          // no connection
+        }
+      }
+    }
     if (!serverDone && session.requestReady && session.stdinInFlight > 0) {
       this.retiredStdin.set(session.id, session.stdinInFlight);
       session.stdinInFlight = 0;
@@ -1685,6 +1708,44 @@ fi
     this.forgetStdin(session);
     if (freed) this.flushWaitingStdin();
     return true;
+  }
+
+  /** execs dropped here before the server ended them, by id: their output is drained (`discarded` in `bytes`; `killed`: SIGKILL sent past the drain allowance) */
+  private drainingExecs = new Map<
+    number,
+    { discarded: number; killed: boolean }
+  >();
+
+  /** Hands `stdout`/`stderr` bytes of output credit back to exec `id` */
+  private grantOutput(id: number, stdout: number, stderr: number) {
+    try {
+      this.sendJson({
+        type: "exec_window",
+        id,
+        stdout: stdout > 0 ? stdout : undefined,
+        stderr: stderr > 0 ? stderr : undefined,
+      });
+    } catch {
+      // no connection: nothing runs any more
+    }
+  }
+
+  /** Output of a draining exec: discarded, its credit handed back */
+  private drainOutput(id: number, stream: "stdout" | "stderr", bytes: number) {
+    const draining = this.drainingExecs.get(id);
+    if (!draining) return;
+    draining.discarded += bytes;
+    if (stream === "stdout") this.grantOutput(id, bytes, 0);
+    else this.grantOutput(id, 0, bytes);
+    // a command that goes on writing (its kill signal ignored): ended
+    if (!draining.killed && draining.discarded > DRAIN_KILL_AFTER_BYTES) {
+      draining.killed = true;
+      try {
+        this.sendExecSignalNow(id, 9);
+      } catch {
+        // no connection
+      }
+    }
   }
 
   /** stdin in flight of execs dropped before the server ended them, by id, in `bytes` (still counted in {@link stdinInFlightTotal}) */
@@ -2176,7 +2237,10 @@ fi
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
       const frame = decodeOutputFrame(buffer);
       const session = this.sessions.get(frame.id);
-      if (!session) return;
+      if (!session) {
+        this.drainOutput(frame.id, frame.stream, frame.data.length);
+        return;
+      }
       applyOutputChunk(session, frame.stream, frame.data);
       return;
     }
@@ -2250,6 +2314,7 @@ fi
   }
 
   private handleExecResponse(message: ExecResponseMessage) {
+    this.drainingExecs.delete(message.id);
     this.releaseRetiredStdin(message.id);
     const session = this.sessions.get(message.id);
     if (!session) return;
@@ -2308,6 +2373,7 @@ fi
       return;
     }
     // a final error: the server is done with the exec
+    this.drainingExecs.delete(message.id);
     this.releaseRetiredStdin(message.id);
     if (session) {
       this.removeSession(session, true);
@@ -2320,6 +2386,7 @@ fi
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     this.retiredStdin.clear();
+    this.drainingExecs.clear();
     this.stdinInFlightTotal = 0;
     for (const session of sessions) {
       this.forgetStdin(session);
@@ -2609,6 +2676,10 @@ export function checkVmmVersion(
     });
   });
 }
+
+/** Output a draining exec may write before it gets a SIGKILL in `bytes` (as the daemon's tail for a disconnected client) */
+const DRAIN_KILL_AFTER_BYTES = 16 * 1024 * 1024;
+
 /** Errors by which the server refused stdin of a running command */
 const STDIN_REFUSALS = new Set([
   "payload_too_large",
