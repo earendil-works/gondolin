@@ -368,6 +368,7 @@ export class NativeSandboxServer extends EventEmitter {
         message: String(p.message),
       };
       if (typeof p.id === "number") message.id = p.id;
+      if (typeof p.final === "boolean") message.final = p.final;
       this.clients.get(p.client)?.sendJson(message);
     });
     transport.onMessage("client_closed", (p) => {

@@ -64,6 +64,7 @@ import {
   connectToSession,
   findSession,
   gcSessions,
+  sessionSocketFeatures,
   listSessions,
 } from "../src/session-registry.ts";
 import {
@@ -456,7 +457,7 @@ function execUsage() {
     "  --stdin        streams stdin to the command (with --sock, one command).",
   );
   console.log(
-    "  The command is killed with what it started when this process goes away.",
+    "  The command is hung up (stdin closed, SIGHUP, later SIGKILL) when this process goes away.",
   );
   console.log("Use -- to pass a command and its arguments directly.");
   console.log("Arguments apply to the most recent --cmd.");
@@ -1633,8 +1634,8 @@ const FIRST_STDIN_ACK_TIMEOUT_MS = 10_000;
 
 function runExecSocket(args: ExecArgs, sockPath: string) {
   // The session socket uses the 5-byte framed JSON/binary IPC protocol, not virtio CBOR.
-  // The session kills a command whose client disconnects, so exiting (or
-  // being killed) also stops what this process started in the VM.
+  // The session hangs up a command whose client disconnects, so exiting (or
+  // being killed) also ends the command (and what it ends on a hang-up).
   let currentIndex = 0;
   let inflightId: number | null = null;
   let exitCode = 0;
@@ -1642,7 +1643,10 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
   // stdin handed to the session and not yet acknowledged, in `bytes`
   let stdinPending = 0;
   let stdinPaused = false;
-  let stdinAcked = false;
+  // a current owner says in its metadata that it acknowledges stdin: no
+  // guessing from silence then
+  let stdinAcked =
+    sessionSocketFeatures(sockPath)?.includes("stdin_ack") ?? false;
   // fires when a session never acknowledges stdin (owners before 0.15.0)
   let firstAckTimer: NodeJS.Timeout | null = null;
 
@@ -1673,7 +1677,7 @@ function runExecSocket(args: ExecArgs, sockPath: string) {
       if (!stdinAcked && !firstAckTimer) {
         firstAckTimer = setTimeout(() => {
           console.error(
-            "error: the session acknowledges no stdin (its owner predates Gondolin 0.15.0); --stdin needs a newer session owner",
+            "error: the session acknowledged no stdin within 10 s (session owners before Gondolin 0.15.0 never do); --stdin needs a newer session owner",
           );
           finish(1);
         }, FIRST_STDIN_ACK_TIMEOUT_MS);

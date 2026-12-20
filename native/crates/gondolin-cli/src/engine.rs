@@ -34,11 +34,28 @@ impl From<EngineError> for String {
 #[derive(Debug)]
 pub enum ClientEvent {
     Status(String),
-    Error { id: Option<u32>, code: String, message: String },
+    /// `terminal`: the error ends exec `id` (`client_error.final`)
+    Error {
+        id: Option<u32>,
+        code: String,
+        message: String,
+        terminal: bool,
+    },
     Closed,
-    Output { id: u32, stdout: bool, data: Vec<u8> },
-    Response { id: u32, exit_code: i32, signal: Option<i32> },
-    StdinAck { id: u32, bytes: u64 },
+    Output {
+        id: u32,
+        stdout: bool,
+        data: Vec<u8>,
+    },
+    Response {
+        id: u32,
+        exit_code: i32,
+        signal: Option<i32>,
+    },
+    StdinAck {
+        id: u32,
+        bytes: u64,
+    },
 }
 
 /// VM-level state.
@@ -362,6 +379,7 @@ async fn route(
                 id,
                 code: get_text(p, "code").unwrap_or("error").into(),
                 message: get_text(p, "message").unwrap_or("").into(),
+                terminal: p.get("final").and_then(|v| v.as_bool()).unwrap_or(false),
             },
         ),
         "client_closed" => {

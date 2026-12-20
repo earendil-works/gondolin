@@ -180,15 +180,20 @@ fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<StdinRead> {
 }
 
 /// Time `exec --sock --stdin` waits for the session's first `stdin_ack` once
-/// it has sent [`STDIN_HIGH_WATER_BYTES`]: session owners before 0.15.0 never
-/// acknowledge stdin, while a current one acknowledges what reached the
-/// guest's pipe even when the command does not read
+/// it has sent [`STDIN_HIGH_WATER_BYTES`], for owners whose metadata does not
+/// say they acknowledge stdin (owners before 0.15.0 never do; 0.15.0 does
+/// but records no features). One deadline from the first stall, whatever
+/// else arrives meanwhile.
 const FIRST_STDIN_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Socket mode. The session kills a command whose client disconnects, so
-/// this process exiting (or being killed) also stops the command and what it
-/// started in the VM.
+/// Socket mode. The session hangs up a command whose client disconnects, so
+/// this process exiting (or being killed) also ends the command (and what it
+/// ends on a hang-up).
 async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
+    // a current owner says in its metadata that it acknowledges stdin: no
+    // guessing from silence then
+    let acks_known =
+        crate::registry::socket_features(path).is_some_and(|f| f.iter().any(|f| f == "stdin_ack"));
     let client = match IpcClient::connect(path).await {
         Ok(c) => c,
         Err(e) => {
@@ -233,7 +238,8 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
         }
         // stdin handed to the session and not acknowledged yet, in `bytes`
         let mut stdin_pending: u64 = 0;
-        let mut acked_any = false;
+        let mut acked_any = acks_known;
+        let mut ack_deadline: Option<tokio::time::Instant> = None;
         loop {
             let reading = stdin.is_some() && stdin_pending < STDIN_HIGH_WATER_BYTES;
             let next = if reading {
@@ -270,11 +276,13 @@ async fn run_socket(args: &ExecArgs, path: &str) -> i32 {
                     }
                 }
             } else if stdin.is_some() && !acked_any {
-                match tokio::time::timeout(FIRST_STDIN_ACK_TIMEOUT, messages.recv()).await {
+                let deadline = *ack_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + FIRST_STDIN_ACK_TIMEOUT);
+                match tokio::time::timeout_at(deadline, messages.recv()).await {
                     Ok(m) => m.unwrap_or(Ok(None)),
                     Err(_) => {
                         eprintln!(
-                            "error: the session acknowledges no stdin (its owner predates Gondolin 0.15.0); --stdin needs a newer session owner"
+                            "error: the session acknowledged no stdin within 10 s (session owners before Gondolin 0.15.0 never do); --stdin needs a newer session owner"
                         );
                         return if exit_code == 0 { 1 } else { exit_code };
                     }

@@ -94,7 +94,7 @@ impl Client {
                         ClientEvent::StdinAck { id, bytes } => {
                             route(id, ExecEvent::StdinAck(bytes))
                         }
-                        ClientEvent::Error { id: Some(id), code, message } => {
+                        ClientEvent::Error { id: Some(id), code, message, .. } => {
                             // advisory stdin errors do not end the exec
                             let terminal = !matches!(
                                 code.as_str(),
@@ -105,7 +105,7 @@ impl Client {
                                 execs.lock().unwrap().remove(&id);
                             }
                         }
-                        ClientEvent::Error { id: None, code, message } => {
+                        ClientEvent::Error { id: None, code, message, .. } => {
                             eprintln!("gondolin: {code}: {message}");
                         }
                         ClientEvent::Closed => break,

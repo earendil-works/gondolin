@@ -154,6 +154,8 @@ export type ErrorMessage = {
   code: string;
   /** human-readable error message */
   message: string;
+  /** the error ends request `id` (its exec was refused or failed); `false`: a refused control message, the exec runs on; absent from daemons before this field (then every error but the stdin advisories ends it) */
+  final?: boolean;
 };
 
 export type SnapshotResponseMessage = {

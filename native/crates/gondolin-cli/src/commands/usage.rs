@@ -97,7 +97,7 @@ pub fn exec() -> String {
 
   --sock PATH|ID uses a Gondolin session IPC socket path or session id.
   --stdin        streams stdin to the command (with --sock, one command).
-  The command is killed with what it started when this process goes away.
+  The command is hung up (stdin closed, SIGHUP, later SIGKILL) when this process goes away.
 Use -- to pass a command and its arguments directly.
 Arguments apply to the most recent --cmd.
 

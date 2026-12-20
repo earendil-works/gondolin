@@ -39,7 +39,17 @@ export type SessionInfo = {
   createdAt: string;
   /** human-readable label */
   label?: string;
+  /** what the session's socket supports (`SESSION_FEATURES`; absent before Gondolin 0.16) */
+  features?: string[];
 };
+
+/**
+ * What a session's IPC socket supports, recorded in its metadata: `stdin_ack`,
+ * `stdin_ack` messages for stdin (owners before 0.15.0 sent none);
+ * `exec_signal`, forwarded signals; `final_errors`, errors say whether they
+ * end the exec (`final`)
+ */
+export const SESSION_FEATURES = ["stdin_ack", "exec_signal", "final_errors"];
 
 /** discovered session entry */
 export type SessionEntry = SessionInfo & {
@@ -111,6 +121,7 @@ export function registerSession(options: { id: string; label?: string }): {
     socketPath: sockPath,
     createdAt: new Date().toISOString(),
     label: options.label,
+    features: [...SESSION_FEATURES],
   };
 
   fs.writeFileSync(metaPath, `${JSON.stringify(info, null, 2)}\n`);
@@ -247,8 +258,16 @@ export async function findSession(query: string): Promise<SessionEntry | null> {
   );
 }
 
-function isNonTerminalExecErrorCode(code: string): boolean {
-  return code === "stdin_backpressure" || code === "stdin_chunk_too_large";
+/**
+ * Whether an error ends its exec: the daemon says so (`final`); without the
+ * field (older daemons) every error but the stdin advisories did.
+ */
+function endsExec(message: ErrorMessage): boolean {
+  if (typeof message.final === "boolean") return message.final;
+  return (
+    message.code !== "stdin_backpressure" &&
+    message.code !== "stdin_chunk_too_large"
+  );
 }
 
 function sendFramed(
@@ -304,15 +323,6 @@ type SessionSnapshotResult = {
   /** callback invoked after the response frame has been queued */
   onResponseQueued?: () => void | Promise<void>;
 };
-
-/** Whether `signal` is a Linux signal number `exec_signal` accepts */
-function isValidSignal(signal: unknown): boolean {
-  return (
-    Number.isInteger(signal) &&
-    (signal as number) >= 1 &&
-    (signal as number) <= 64
-  );
-}
 
 /**
  * `message` as stdin messages of at most `limit` data bytes each (the eof
@@ -527,7 +537,8 @@ export class SessionIpcServer {
 
               sendJson(socket, remapped);
 
-              if (!isNonTerminalExecErrorCode(message.code)) {
+              // a refused control message leaves the exec running: keep it
+              if (endsExec(message)) {
                 const internalId = message.id;
                 internalToExternal.delete(internalId);
                 externalToInternal.delete(externalId);
@@ -612,18 +623,6 @@ export class SessionIpcServer {
       const internalId = externalToInternal.get(message.id);
       if (internalId === undefined) {
         sendError(socket, "unknown_id", "request id not found", message.id);
-        return;
-      }
-
-      if (message.type === "exec_signal" && !isValidSignal(message.signal)) {
-        // answered here: the daemon's refusal would read as the command's
-        // end and drop the id while the command runs on
-        sendError(
-          socket,
-          "invalid_request",
-          "exec_signal requires a signal number between 1 and 64",
-          message.id,
-        );
         return;
       }
 
@@ -885,4 +884,21 @@ export function connectToSession(
       socket.destroy();
     },
   };
+}
+
+/**
+ * The features a session socket's owner recorded in its metadata
+ * (`<uuid>.json` beside `<uuid>.sock`); `null` when there is none, or it
+ * records none (owners before Gondolin 0.16).
+ */
+export function sessionSocketFeatures(sockPath: string): string[] | null {
+  if (!sockPath.endsWith(".sock")) return null;
+  try {
+    const info = JSON.parse(
+      fs.readFileSync(`${sockPath.slice(0, -".sock".length)}.json`, "utf8"),
+    ) as SessionInfo;
+    return Array.isArray(info.features) ? info.features : null;
+  } catch {
+    return null;
+  }
 }

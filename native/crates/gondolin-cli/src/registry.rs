@@ -29,7 +29,25 @@ gondolin_wire::wire_struct! {
         pub socket_path: String as "socketPath",
         pub created_at: String as "createdAt",
         pub label: Option<String>,
+        /// what the session's socket supports ([`SESSION_FEATURES`]; empty
+        /// before Gondolin 0.16)
+        pub features: Vec<String> = Default::default(),
     }
+}
+
+/// What a session's IPC socket supports (`SESSION_FEATURES`): `stdin_ack`
+/// messages for stdin, forwarded `exec_signal`, errors saying whether they
+/// end the exec (`final`)
+pub const SESSION_FEATURES: &[&str] = &["stdin_ack", "exec_signal", "final_errors"];
+
+/// The features recorded in the metadata beside session socket `sock`
+/// (`<uuid>.json`); `None` without metadata or features (older owners).
+pub fn socket_features(sock: &str) -> Option<Vec<String>> {
+    let meta = sock.strip_suffix(".sock")?;
+    let text = std::fs::read_to_string(format!("{meta}.json")).ok()?;
+    let value = gondolin_wire::json::parse(&text).ok()?;
+    let info = SessionInfo::from_value(&value).ok()?;
+    (!info.features.is_empty()).then_some(info.features)
 }
 
 /// A discovered session (`SessionEntry`).
@@ -78,6 +96,7 @@ pub fn register(id: &str, label: Option<String>) -> Result<SessionInfo, String> 
         socket_path: dir.join(format!("{id}.sock")).display().to_string(),
         created_at: crate::checkpoint::iso_now(),
         label,
+        features: SESSION_FEATURES.iter().map(|f| f.to_string()).collect(),
     };
     let mut json = gondolin_wire::json::to_string_pretty(&info.to_value());
     json.push('\n');
@@ -487,18 +506,25 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                                             );
                                         }
                                     }
-                                    ClientEvent::Error { id: Some(id), code, message } => {
+                                    ClientEvent::Error {
+                                        id: Some(id),
+                                        code,
+                                        message,
+                                        terminal,
+                                    } => {
                                         if let Some(ext) = external(id) {
-                                            send(error_json(&code, &message, Some(ext)));
-                                            if !matches!(
-                                                code.as_str(),
-                                                "stdin_backpressure" | "stdin_chunk_too_large"
-                                            ) {
+                                            let mut v = error_json(&code, &message, Some(ext));
+                                            v.insert("final", terminal);
+                                            send(v);
+                                            // only an error that ends the exec
+                                            // frees its id: a refused control
+                                            // message leaves it running
+                                            if terminal {
                                                 release(id);
                                             }
                                         }
                                     }
-                                    ClientEvent::Error { id: None, code, message } => {
+                                    ClientEvent::Error { id: None, code, message, .. } => {
                                         send(error_json(&code, &message, None));
                                     }
                                     ClientEvent::Status(state) => {
@@ -529,18 +555,6 @@ async fn serve_connection(stream: UnixStream, ctx: Arc<IpcContext>, ids: Arc<Mut
                     send_json(error_json("unknown_id", "request id not found", ext_id));
                     continue;
                 };
-                if t == "exec_signal"
-                    && !msg["signal"].as_u64().is_some_and(|s| (1..=64).contains(&s))
-                {
-                    // answered here: the daemon's refusal would read as the
-                    // command's end and drop the id while the command runs on
-                    send_json(error_json(
-                        "invalid_request",
-                        "exec_signal requires a signal number between 1 and 64",
-                        ext_id,
-                    ));
-                    continue;
-                }
                 let mut payload = msg.clone();
                 {
                     let obj = &mut payload;
@@ -733,12 +747,19 @@ mod tests {
             socket_path: "/s".into(),
             created_at: "2024-01-01T00:00:00.000Z".into(),
             label: None,
+            features: vec!["stdin_ack".into()],
         };
         let s = gondolin_wire::json::to_string(&info.to_value());
         assert_eq!(
             s,
-            r#"{"id":"x","pid":1,"socketPath":"/s","createdAt":"2024-01-01T00:00:00.000Z"}"#
+            r#"{"id":"x","pid":1,"socketPath":"/s","createdAt":"2024-01-01T00:00:00.000Z","features":["stdin_ack"]}"#
         );
+        // older metadata has no features
+        let old = gondolin_wire::json::parse(
+            r#"{"id":"x","pid":1,"socketPath":"/s","createdAt":"2024-01-01T00:00:00.000Z"}"#,
+        )
+        .unwrap();
+        assert!(SessionInfo::from_value(&old).unwrap().features.is_empty());
     }
 
     #[test]
