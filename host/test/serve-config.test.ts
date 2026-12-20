@@ -67,6 +67,27 @@ test("serve config: network off, open and closed", () => {
   );
 });
 
+test("serve config: tmpfs (as VMOptions.tmpfs)", () => {
+  assert.equal(parseServeConfig("{}", noEnv).tmpfs, undefined);
+  assert.deepEqual(parseServeConfig('{ "tmpfs": {} }', noEnv).tmpfs, {});
+  assert.deepEqual(
+    parseServeConfig(
+      '{ "tmpfs": { "/tmp": { "size": 1048576, "mode": "1777" }, "/var/log": null } }',
+      noEnv,
+    ).tmpfs,
+    { "/tmp": { size: "1048576", mode: "1777" }, "/var/log": {} },
+  );
+  const err = (doc: string, match: RegExp) =>
+    assert.throws(() => parseServeConfig(doc, noEnv), match);
+  err('{ "tmpfs": { "/tmp/": {} } }', /normalized/);
+  err('{ "tmpfs": { "/a/../b": {} } }', /normalized/);
+  err('{ "tmpfs": { "/a b": {} } }', /cannot pass/);
+  err('{ "tmpfs": { "/proc": {} } }', /reserved/);
+  err('{ "tmpfs": { "/tmp": { "size": -1 } } }', /positive/);
+  err('{ "tmpfs": { "/tmp": { "size": "12x" } } }', /k\/m\/g/);
+  err('{ "tmpfs": { "/tmp": { "mode": "999" } } }', /octal/);
+});
+
 test("serve config: refusals", () => {
   const err = (doc: string, match: RegExp) =>
     assert.throws(() => parseServeConfig(doc, noEnv), match);

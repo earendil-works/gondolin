@@ -117,6 +117,8 @@ function serveConfig(name: string, config: unknown): string {
 }
 const rootDisk = path.join(hostDir, "box.raw");
 fs.writeFileSync(rootDisk, "");
+const qcowDisk = path.join(hostDir, "box.qcow");
+fs.writeFileSync(qcowDisk, "");
 
 type Case = {
   name: string;
@@ -344,20 +346,97 @@ const cases: Case[] = [
     },
   },
   {
-    name: "serve never grows the image's own rootfs",
+    name: "serve takes .qcow as qcow2 (as the SDK and gondolind do)",
     args: [
       "serve",
       "--print-configure",
       "--config",
-      serveConfig("serve-base-grow", {
-        rootDisk: {
-          path: path.join(guestDir ?? "/nonexistent", "rootfs.ext4"),
-        },
-        rootfs: { size: "4G" },
+      serveConfig("serve-disk-qcow", { rootDisk: { path: qcowDisk } }),
+    ],
+    check: (out) => {
+      assert.equal(out.configure.vm.root_disk.format, "qcow2");
+    },
+  },
+  {
+    name: "serve tmpfs replaces the image's scratch mounts",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-tmpfs", {
+        tmpfs: { "/tmp": {}, "/var/cache": { size: "64m", mode: "0755" } },
       }),
     ],
-    error: "rootfs.size refuses to resize the base rootfs image",
+    check: (out) => {
+      assert.deepEqual(out.configure.vm.append_extra, [
+        "gondolin.tmpfs=/tmp,/var/cache:size=64m:mode=0755",
+      ]);
+    },
   },
+  {
+    name: "serve with no tmpfs at all",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-tmpfs-none", { tmpfs: {} }),
+    ],
+    check: (out) => {
+      assert.deepEqual(out.configure.vm.append_extra, ["gondolin.tmpfs=none"]);
+    },
+  },
+  {
+    name: "serve reads cpus 2.0 as 2 (as JavaScript does)",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-cpus-float", { cpus: 2.0 }),
+    ],
+    check: (out) => {
+      assert.equal(out.configure.vm.cpus, 2);
+    },
+  },
+  {
+    name: "serve on firecracker",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-firecracker", { vmm: "firecracker" }),
+    ],
+    check: (out) => {
+      assert.equal(out.configure.vm.firecracker_path, "firecracker");
+    },
+  },
+  {
+    name: "serve refuses memory beyond what a VMM takes",
+    args: [
+      "serve",
+      "--print-configure",
+      "--config",
+      serveConfig("serve-memory-huge", { memory: "9999999999G" }),
+    ],
+    error: 'invalid memory: "9999999999G"',
+  },
+  // the image's own rootfs is known only with guest assets
+  ...(guestDir
+    ? [
+        {
+          name: "serve never grows the image's own rootfs",
+          args: [
+            "serve",
+            "--print-configure",
+            "--config",
+            serveConfig("serve-base-grow", {
+              rootDisk: { path: path.join(guestDir, "rootfs.ext4") },
+              rootfs: { size: "4G" },
+            }),
+          ],
+          error: "rootfs.size refuses to resize the base rootfs image",
+        },
+      ]
+    : []),
   {
     name: "serve refuses unknown settings",
     args: [
@@ -487,6 +566,43 @@ const serveRefusals: Array<[string, unknown, string]> = [
     "network.dns needs the network (network.enabled is false)",
   ],
   ["a misspelt key", { netwrok: {} }, "config.netwrok is not a known setting"],
+  ["a non-integer cpu count", { cpus: 2.5 }, "cpus must be a whole number"],
+  ["tmpfs as a list", { tmpfs: ["/tmp"] }, "tmpfs must be an object"],
+  [
+    "a relative tmpfs path",
+    { tmpfs: { tmp: {} } },
+    "tmpfs.tmp must be an absolute, normalized guest path other than /",
+  ],
+  [
+    "tmpfs over /",
+    { tmpfs: { "/": {} } },
+    "tmpfs./ must be an absolute, normalized guest path other than /",
+  ],
+  [
+    "a tmpfs path /init cannot pass",
+    { tmpfs: { "/a,b": {} } },
+    "tmpfs./a,b has characters /init cannot pass",
+  ],
+  [
+    "a reserved tmpfs path",
+    { tmpfs: { "/run/x": {} } },
+    "tmpfs./run/x is a reserved path",
+  ],
+  [
+    "a tmpfs size",
+    { tmpfs: { "/tmp": { size: "0" } } },
+    "tmpfs./tmp.size must be bytes, a k/m/g suffixed size or a percentage",
+  ],
+  [
+    "a tmpfs mode",
+    { tmpfs: { "/tmp": { mode: "rwx" } } },
+    "tmpfs./tmp.mode must be an octal string such as 1777",
+  ],
+  [
+    "an unknown tmpfs option",
+    { tmpfs: { "/tmp": { uid: 0 } } },
+    "tmpfs./tmp.uid is not a known setting",
+  ],
 ];
 
 for (const [name, config, message] of serveRefusals) {
