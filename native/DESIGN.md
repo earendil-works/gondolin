@@ -672,10 +672,15 @@ global across clients) and implements its queueing and credit rules: exec admiss
 while a file operation runs, stdin queued against guest-granted credit with
 per-exec/total caps, pty resizes and output windows retried when the guest
 channel is full, disconnect semantics (a disconnected client's running execs
-are hung up: their stdin ends and their process group gets SIGHUP at once,
-SIGKILL after 1.5 s if the guest has not reported their end; their output is
-dropped with its credit handed back so they can drain, and they keep their
-ids until they finish). Daemon → controller: `client_status { client,
+are hung up: with the guest feature `exec_hangup` sandboxd closes stdin, sends
+SIGHUP and keeps the exec until its process group is empty, otherwise the
+daemon sends the stdin end and SIGHUP; SIGKILL after 1.5 s if the guest has
+not reported their end, after which sandboxd stops reading their output;
+their output is dropped with its credit handed back, at most 16 MiB and not
+after the SIGKILL; before the guest of a boot announced its features
+(`vfs_ready`/`vfs_error`) hang-ups and signals wait for them; execs keep their
+ids until they finish). `client_error.final` says whether an error ends its
+exec (a refused control message does not). Daemon → controller: `client_status { client,
 state }`, `client_error { client, id?, code, message }`, `client_closed {
 client }`, `exec_output { client, id, stream, data }`, `exec_response { client,
 id, exit_code, signal? }`, `client_stdin_ack { client, id, bytes }` (stdin

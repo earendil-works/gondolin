@@ -408,27 +408,40 @@ A command run through the session socket belongs to the connection that
 started it. When the client disconnects (it exits, is killed or closes the
 socket) the session hangs the command up, as a terminal going away does:
 
-- its stdin is closed and its process group gets `SIGHUP` at once;
+- its stdin is closed (not for a pty) and its process group gets `SIGHUP` at
+  once;
 - if the guest has not reported its end 1.5 s later, its process group gets
   `SIGKILL`;
-- its output is dropped (and the guest is allowed to keep writing, so a
-  command blocked on a full pipe can end).
+- its output is dropped, and the guest may keep writing (up to 16 MiB, and
+  not after the `SIGKILL`) so a command blocked on a full pipe can end.
 
-What ends with it: every process still in the command's process group, and
-whatever the command ends itself on `SIGHUP` or end of input. An interactive
-shell (`bash -i`, what `gondolin attach` runs) sends `SIGHUP` to its jobs, and
-servers such as Pi's `pi-env` end the commands they started. A process that
-left the group on its own (`setsid`, a daemon, a job of a shell that was
-killed rather than hung up) and is not ended by the command keeps running.
-Guest images older than 0.15.0 cannot be signalled: their commands only get
-their stdin closed.
+What ends with it: every process still in the command's process group, also
+one that ignores `SIGHUP` (the exec lasts until the group is empty, and the
+`SIGKILL` ends it), and whatever the command ends itself on `SIGHUP` or end
+of input. An interactive shell (`bash -i`, what `gondolin attach` runs) sends
+`SIGHUP` to its jobs, and servers such as Pi's `pi-env` end the commands they
+started. A process that left the group on its own (`setsid`, a daemon, a job
+of a shell that was killed rather than hung up) and is not ended by the
+command keeps running; once the `SIGKILL` was sent, the guest stops reading
+the command's output, so such a process holding it no longer keeps the exec
+(and the VM's file operations, which wait for running execs) busy. A
+disconnect or signal before the guest finished booting takes effect once it
+has. The process-group rule and the hang-up before boot need a guest image
+built with this version; older images get `SIGHUP` and `SIGKILL` from the
+daemon, and images older than 0.15.0 cannot be signalled at all: their
+commands only get their stdin closed.
 
 A client sends input with `stdin` messages after an `exec` with
 `stdin: true` (larger messages than the session's `maxStdinBytes` are split
 by the session), and signals its command with
-`{ type: "exec_signal", id, signal }` (a Linux signal number from 1 to 64; an
-invalid one is answered with `invalid_request` and the command is kept),
-answered by the command's `exec_response`.
+`{ type: "exec_signal", id, signal }` (a Linux signal number from 1 to 64),
+answered by the command's `exec_response`. Errors carry `final`: `true` when
+the error ends the command (its `exec` was refused or failed), `false` for a
+refused control message (an invalid signal or `pty_resize`, `stdin` the
+command does not take or past the session's queue limit), after which the
+command still belongs to its client. A session records what its socket
+supports in its metadata (`features` in `<uuid>.json`: `stdin_ack`,
+`exec_signal`, `final_errors`).
 
 The registry helpers are exported for programmatic use: `listSessions()`,
 `findSession(idOrPrefix)`, `gcSessions()` and `connectToSession()`; see
