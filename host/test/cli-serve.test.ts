@@ -1344,6 +1344,17 @@ for (const [name, cli] of clis()) {
     assert.match(snap.stderr, /is backed by/);
     // refused before the VM stopped: it runs on
     assert.equal(await guest(cli, r, "cat /opt/marker"), "overlay\n");
+    // also through a directory that does not exist yet and back
+    const dotted = path.join(dir, "new", "..", "myroot.raw");
+    const through = await run(cli, [
+      "snapshot",
+      r.ready.session,
+      "--output",
+      dotted,
+    ]);
+    assert.notEqual(through.code, 0, through.stdout);
+    assert.match(through.stderr, /is backed by/);
+    assert.equal(await guest(cli, r, "cat /opt/marker"), "overlay\n");
     assert.equal(fs.statSync(raw).size, size, "the backing file is intact");
     assert.ok(fs.existsSync(disk), "the overlay is in place");
     process.kill(r.ready.pid, "SIGTERM");
@@ -1700,5 +1711,105 @@ for (const [name, cli] of clis()) {
       ];
     }
     assert.deepEqual(left, [], "the check's processes are gone");
+  });
+}
+
+for (const [name, cli] of clis()) {
+  test(`serve (${name} cli): a snapshot onto another running VM's disk is refused`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-busy-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const diskA = await qcowDisk(cli, dir);
+    const diskB = await qcowDisk(cli, dir);
+    const a = await startServe(cli, { rootDisk: { path: diskA } });
+    killAfter(t, a);
+    const b = await startServe(cli, { rootDisk: { path: diskB } });
+    killAfter(t, b);
+    await guest(cli, a, "echo alpha > /opt/marker; sync");
+    const inode = fs.statSync(diskA).ino;
+    const snap = await run(cli, [
+      "snapshot",
+      b.ready.session,
+      "--output",
+      diskA,
+    ]);
+    assert.notEqual(snap.code, 0, snap.stdout);
+    assert.match(snap.stderr, /root disk of a running VM/);
+    // B runs on, A's disk is A's
+    assert.equal(await guest(cli, b, "echo alive"), "alive\n");
+    assert.equal(fs.statSync(diskA).ino, inode);
+    assert.equal(await guest(cli, a, "cat /opt/marker"), "alpha\n");
+    for (const r of [a, b]) {
+      process.kill(r.ready.pid, "SIGTERM");
+      assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
+    }
+  });
+
+  test(`serve (${name} cli): a refused snapshot's undelivered answer ends its connection too`, {
+    skip,
+    timeout: timeout * 2,
+  }, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-serve-ref-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const disk = await qcowDisk(cli, dir);
+    const r = await startServe(cli, { rootDisk: { path: disk } });
+    killAfter(t, r);
+    await guest(
+      cli,
+      r,
+      "touch /tmp/fail-once; " +
+        fakeSync(
+          '[ "$1" = -f ] && [ -e /tmp/fail-once ] && { rm /tmp/fail-once; echo "sync: Input/output error" >&2; exit 1; }',
+        ),
+    );
+    const net = await import("node:net");
+    const stalled = async (extra: unknown[]) => {
+      const sock = net.connect(r.ready.socket);
+      await new Promise<void>((res) => sock.once("connect", () => res()));
+      t.after(() => sock.destroy());
+      sock.pause();
+      for (const m of extra) sock.write(frame(m));
+      sock.write(
+        frame({
+          type: "exec",
+          id: 1,
+          cmd: "/bin/sh",
+          argv: [
+            "-c",
+            "/bin/busybox dd if=/dev/zero bs=1M count=4 2>/dev/null",
+          ],
+          stdout_window: 8 * 1024 * 1024,
+        }),
+      );
+      return sock;
+    };
+    // A's snapshot fails; its answer waits behind its output
+    const a = await stalled([]);
+    await new Promise((res) => setTimeout(res, 1000));
+    a.write(
+      frame({ type: "snapshot", id: 2, path: path.join(dir, "a.qcow2") }),
+    );
+    await new Promise((res) => setTimeout(res, 1000));
+    // B's is refused meanwhile, and B does not read either
+    const b = await stalled([
+      { type: "exec", id: 7, cmd: "sleep", argv: ["978"] },
+    ]);
+    await new Promise((res) => setTimeout(res, 1000));
+    b.write(
+      frame({ type: "snapshot", id: 3, path: path.join(dir, "b.qcow2") }),
+    );
+    a.destroy();
+    await new Promise((res) => setTimeout(res, 13_000));
+    let left = "";
+    for (let i = 0; i < 50; i++) {
+      left = await guest(cli, r, "pgrep -x -f 'sleep 978' || true");
+      if (!left.trim()) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.equal(left.trim(), "", "B's command outlived its stalled answer");
+    process.kill(r.ready.pid, "SIGTERM");
+    assert.equal(await exitsWithin(r, 30_000), 0, r.stderr());
   });
 }
