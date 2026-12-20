@@ -360,6 +360,9 @@ export class NativeSandboxServer extends EventEmitter {
   private installHandlers(transport: NativeTransport) {
     transport.onMessage("status", (p) => {
       this.status = p.state as SandboxState;
+      // a VMM that runs owes an `exit` report (the daemon sends it after
+      // `stopped`; a daemon that goes away in between still ends it)
+      if (this.status !== "stopped") this.exitOwed = true;
       this.vmmPid = typeof p.vmm_pid === "number" ? p.vmm_pid : null;
       for (const client of this.clients.values()) {
         client.sendJson({ type: "status", state: this.status });
@@ -411,6 +414,7 @@ export class NativeSandboxServer extends EventEmitter {
       this.emitDebug(p.component as DebugComponent, String(p.message ?? ""));
     });
     transport.onMessage("exit", (p) => {
+      this.exitOwed = false;
       this.emit("exit", {
         code: typeof p.code === "number" ? p.code : null,
         signal: typeof p.signal === "string" ? p.signal : null,
@@ -479,14 +483,18 @@ export class NativeSandboxServer extends EventEmitter {
       this.clients.delete(id);
       client.close();
     }
+    const owed = this.exitOwed;
+    this.exitOwed = false;
     if (!this.closing) {
       this.emit("error", err);
-      if (wasRunning) {
+      if (wasRunning || owed) {
         this.emit("exit", { code: null, signal: null, error: err });
       }
     }
   }
 
+  /** a VMM ran and its `exit` has not been reported yet */
+  private exitOwed = false;
   private closing = false;
 
   private async closeInternal(): Promise<void> {

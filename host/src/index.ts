@@ -11,6 +11,7 @@ export {
   type VMOptions,
   type VMState,
   type VmStopEvent,
+  type CheckpointError,
   type EnableSshOptions,
   type SshAccess,
   type VmFs,

@@ -15,7 +15,7 @@ import {
   inferDiskFormatFromPath,
   parseDiskSizeToBytes,
 } from "../src/vm/disk.ts";
-import { VM } from "../src/vm/core.ts";
+import { GUEST_SYNC_SCRIPT, VM } from "../src/vm/core.ts";
 import {
   nativeDaemonCommand,
   resolveNativeBinary,
@@ -2399,10 +2399,32 @@ async function runServe(argv: string[]) {
     if (stateFile && line) removeOwnStateFile(stateFile, line);
     process.exit(code);
   };
+  // the VM stopped (a stop event came, also during a stop of serve's own)
+  let vmStopped = false;
   const finish = async (code: number, reason: string, sync: boolean) => {
     if (stopping) return;
     stopping = true;
     log(reason);
+    // a snapshot being made owns the stop: its answer and its status
+    const snapshot = vm.pendingCheckpoint();
+    if (snapshot) {
+      log("stopping once the snapshot is answered");
+      const failed = await snapshot.then(
+        () => null,
+        (err: unknown) => errorMessage(err),
+      );
+      if (failed === null) {
+        log("the session was snapshotted");
+        await end(0);
+        return;
+      }
+      log(`the snapshot failed: ${failed}`);
+      // refused before the VM stopped: an ordinary stop after all
+      if (vmStopped) {
+        await end(1);
+        return;
+      }
+    }
     if (sync && !(await syncServeGuest(vm, log))) code = 1;
     await end(code);
   };
@@ -2410,6 +2432,7 @@ async function runServe(argv: string[]) {
   // never reported ready); a snapshot ends it once the checkpoint is
   // written and its request answered
   vm.onStop((event) => {
+    vmStopped = true;
     if (stopping) return;
     stopping = true;
     if (event.checkpoint) {
@@ -2500,7 +2523,7 @@ async function syncServeGuest(
 ): Promise<boolean> {
   try {
     const result = await Promise.race([
-      vm.exec(["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"], {
+      vm.exec(["/bin/sh", "-c", GUEST_SYNC_SCRIPT], {
         env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
       }),
       delay(SERVE_STOP_SYNC_TIMEOUT_MS).then(() => {

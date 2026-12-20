@@ -50,6 +50,7 @@ import {
   gcSessions,
   registerSession,
   SESSION_FEATURES,
+  sessionSocketPath,
   unregisterSession,
 } from "../session-registry.ts";
 import {
@@ -727,11 +728,23 @@ export class VM {
    */
   async close() {
     // a checkpoint in progress owns the shutdown (its export stops the VM
-    // and its caller, e.g. the CLI on `sandbox_stopped`, may close meanwhile)
+    // and its caller, e.g. the CLI on `sandbox_stopped`, may close meanwhile),
+    // until a session-socket request for it was answered
     const inFlight = this.checkpointInFlight;
     if (inFlight) await inFlight.catch(() => undefined);
+    const answered = this.checkpointAnswered;
+    if (answered) await answered.catch(() => undefined);
     this.closed = true;
     return this.closeSingleflight.run(() => this.closeInternal());
+  }
+
+  /**
+   * @internal The checkpoint being made (settling once it is written or
+   * failed and a session-socket request for it was answered), or null: a
+   * supervisor stopping meanwhile waits for it.
+   */
+  pendingCheckpoint(): Promise<unknown> | null {
+    return this.checkpointAnswered ?? this.checkpointInFlight;
   }
 
   /**
@@ -1507,13 +1520,9 @@ fi
     const finalErrors =
       this.server instanceof NativeSandboxServer &&
       this.server.hasDaemonFeature("exec.final_errors");
-    const { socketPath } = registerSession({
-      id: this.id,
-      label: this.sessionLabel,
-      features: SESSION_FEATURES.filter(
-        (f) => f !== "final_errors" || finalErrors,
-      ),
-    });
+    // published once its socket listens: a concurrent gc takes a session
+    // with metadata and no listening socket for a dead one
+    const socketPath = sessionSocketPath(this.id);
 
     let sessionIpc: SessionIpcServer | null = null;
     try {
@@ -1551,11 +1560,19 @@ fi
       }
 
       sessionIpc.start();
+      await sessionIpc.whenListening();
 
       if (startupGeneration !== undefined) {
         this.ensureStartupGeneration(startupGeneration);
       }
 
+      registerSession({
+        id: this.id,
+        label: this.sessionLabel,
+        features: SESSION_FEATURES.filter(
+          (f) => f !== "final_errors" || finalErrors,
+        ),
+      });
       this.sessionIpc = sessionIpc;
     } catch (err) {
       if (sessionIpc) {
@@ -2619,9 +2636,11 @@ fi
     fs.mkdirSync(path.dirname(resolvedCheckpointPath), { recursive: true });
     // the daemon stops the VM, collapses a resumed checkpoint's chain onto
     // the rootfs and moves (local) or streams (remote) the disk here
+    // a name of this attempt's own: a failed export leaves the disk there,
+    // and a later attempt must never replace it
     const partial = path.join(
       path.dirname(resolvedCheckpointPath),
-      `.${path.basename(resolvedCheckpointPath)}.partial-${process.pid}`,
+      `.${path.basename(resolvedCheckpointPath)}.partial-${process.pid}-${randomUUID().slice(0, 8)}`,
     );
     // a local daemon moves the controller's own disk (not a copy) into the
     // export: a failed export, or one whose answer was lost, may have left
@@ -2630,7 +2649,11 @@ fi
     const keepOrRemove = (err: unknown): Error => {
       const message = errorMessage(err);
       if (ownDisk && fs.existsSync(partial)) {
-        return new Error(`${message} (the root disk was left at ${partial})`);
+        const kept = new Error(
+          `${message} (the root disk was left at ${partial})`,
+        ) as CheckpointError;
+        kept.recoveryPath = partial;
+        return kept;
       }
       fs.rmSync(partial, { force: true });
       return err instanceof Error ? err : new Error(message);
@@ -2711,7 +2734,7 @@ fi
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
-        this.exec(["/bin/sh", "-c", "/bin/sync && /bin/sync -f /"], {
+        this.exec(["/bin/sh", "-c", GUEST_SYNC_SCRIPT], {
           env: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
         }),
         new Promise<never>((_, reject) => {
@@ -2821,6 +2844,20 @@ const STDIN_REFUSALS = new Set([
   "stdin_backpressure",
   "stdin_chunk_too_large",
 ]);
+
+/**
+ * The guest's flush (a checkpoint's, serve's stop's): every filesystem, then
+ * the root's with `-f` where `sync` knows it. Run with a fixed `PATH`.
+ * @internal
+ */
+export const GUEST_SYNC_SCRIPT =
+  "PATH=/usr/sbin:/usr/bin:/sbin:/bin; sync && { sync -f / 2>/dev/null || sync; }";
+
+/** A failed checkpoint that moved the VM's own disk somewhere */
+export type CheckpointError = Error & {
+  /** where the VM's own disk was left (the export moved it) */
+  recoveryPath?: string;
+};
 
 /** Time the guest gets to flush its filesystems before a checkpoint in `ms` */
 const CHECKPOINT_SYNC_TIMEOUT_MS = 10_000;

@@ -71,6 +71,12 @@ function socketPath(id: string): string {
   return path.join(SESSIONS_DIR, `${id}.sock`);
 }
 
+/** where session `id`'s socket goes (publish its metadata once it listens) */
+export function sessionSocketPath(id: string): string {
+  ensureSessionsDir();
+  return socketPath(id);
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -130,7 +136,18 @@ export function registerSession(options: {
     features: [...(options.features ?? SESSION_FEATURES)],
   };
 
-  fs.writeFileSync(metaPath, `${JSON.stringify(info, null, 2)}\n`);
+  // atomically: a concurrent gc never reads half of it
+  const tmp = path.join(
+    path.dirname(metaPath),
+    `.${options.id}.json.tmp-${process.pid}`,
+  );
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(info, null, 2)}\n`);
+    fs.renameSync(tmp, metaPath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
   return { socketPath: sockPath, metadataPath: metaPath };
 }
 
@@ -189,7 +206,41 @@ export async function listSessions(): Promise<SessionEntry[]> {
   return entries;
 }
 
-/** collect stale sessions and orphan socket files */
+/**
+ * How long a session's metadata may look stale while it is being set up (an
+ * owner older than this version writes it before its socket listens) in `ms`
+ */
+const REGISTRY_GRACE_MS = 10_000;
+
+/**
+ * Whether `<id>.json` names a session that is gone (its owner died, or its
+ * socket does not answer), read again on each call: gc asks twice before it
+ * removes anything, so an entry published or replaced meanwhile stays.
+ */
+async function isStaleEntry(dir: string, id: string): Promise<boolean> {
+  const filePath = path.join(dir, `${id}.json`);
+  let young = false;
+  let info: SessionInfo | null = null;
+  try {
+    young = Date.now() - fs.statSync(filePath).mtimeMs < REGISTRY_GRACE_MS;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as SessionInfo;
+    if (parsed.id && Number.isInteger(parsed.pid) && parsed.socketPath) {
+      info = parsed;
+    }
+  } catch {
+    // gone meanwhile, or not readable (yet)
+    if (!fs.existsSync(filePath)) return false;
+  }
+  if (!info) return !young;
+  if (!isPidAlive(info.pid)) return true;
+  return !young && !(await isSocketAlive(info.socketPath));
+}
+
+/**
+ * Collects stale sessions and orphan socket files. A session in setup is
+ * left alone: its socket listens before its metadata is published, and a
+ * socket that answers is never removed.
+ */
 export async function gcSessions(): Promise<number> {
   const dir = ensureSessionsDir();
   let files: string[];
@@ -200,50 +251,28 @@ export async function gcSessions(): Promise<number> {
     return 0;
   }
 
-  const staleIds = new Set<string>();
-  const knownIds = new Set<string>();
-
+  let removed = 0;
   for (const file of files) {
-    if (!file.endsWith(".json")) continue;
-
-    const filePath = path.join(dir, file);
-
-    try {
-      const info = JSON.parse(fs.readFileSync(filePath, "utf8")) as SessionInfo;
-      if (!info.id || !Number.isInteger(info.pid) || !info.socketPath) {
-        staleIds.add(file.replace(/\.json$/, ""));
-        continue;
+    if (file.endsWith(".json")) {
+      const id = file.replace(/\.json$/, "");
+      if ((await isStaleEntry(dir, id)) && (await isStaleEntry(dir, id))) {
+        unregisterSession(id);
+        removed += 1;
       }
-
-      knownIds.add(info.id);
-
-      if (!isPidAlive(info.pid)) {
-        staleIds.add(info.id);
-        continue;
+    } else if (file.endsWith(".sock")) {
+      const id = file.replace(/\.sock$/, "");
+      if (files.includes(`${id}.json`)) continue;
+      const sock = path.join(dir, file);
+      if (
+        !(await isSocketAlive(sock)) &&
+        !fs.existsSync(path.join(dir, `${id}.json`))
+      ) {
+        fs.rmSync(sock, { force: true });
+        removed += 1;
       }
-
-      const alive = await isSocketAlive(info.socketPath);
-      if (!alive) {
-        staleIds.add(info.id);
-      }
-    } catch {
-      staleIds.add(file.replace(/\.json$/, ""));
     }
   }
-
-  for (const file of files) {
-    if (!file.endsWith(".sock")) continue;
-    const id = file.replace(/\.sock$/, "");
-    if (!knownIds.has(id)) {
-      staleIds.add(id);
-    }
-  }
-
-  for (const id of staleIds) {
-    unregisterSession(id);
-  }
-
-  return staleIds.size;
+  return removed;
 }
 
 /** the session with exactly this id, without looking at any other */
@@ -439,12 +468,26 @@ export class SessionIpcServer {
       this.handleConnection(socket);
     });
 
+    this.listening = new Promise<void>((resolve, reject) => {
+      server.once("listening", () => resolve());
+      server.once("error", reject);
+    });
+    // later errors are nobody's to handle
+    this.listening.catch(() => {});
     server.on("error", () => {
       // ignore
     });
 
     server.listen(this.sockPath);
     this.server = server;
+  }
+
+  private listening: Promise<void> | null = null;
+
+  /** Resolves once the socket listens (after `start()`), rejects if it cannot */
+  async whenListening(): Promise<void> {
+    if (!this.listening) throw new Error("the session socket was not started");
+    await this.listening;
   }
 
   async close(): Promise<void> {
@@ -507,6 +550,11 @@ export class SessionIpcServer {
     const snapshotIds = new Set<number>();
 
     let connection: SandboxConnection | null = null;
+    // snapshot requests of this socket not answered yet: the socket stays
+    // open for their answers even when its sandbox connection ends (a
+    // snapshot closes the VM's server underneath it)
+    let pendingSnapshots = 0;
+    let closeWhenAnswered = false;
 
     const ensureConnection = (): SandboxConnection | null => {
       if (connection) {
@@ -595,6 +643,11 @@ export class SessionIpcServer {
             sendJson(socket, message);
           },
           () => {
+            connection = null;
+            if (pendingSnapshots > 0) {
+              closeWhenAnswered = true;
+              return;
+            }
             socket.destroy();
           },
         );
@@ -753,10 +806,19 @@ export class SessionIpcServer {
       }
 
       snapshotIds.add(message.id);
-      let markAnswered!: () => void;
+      let resolveAnswered!: () => void;
       const answered = new Promise<void>((resolve) => {
-        markAnswered = resolve;
+        resolveAnswered = resolve;
       });
+      pendingSnapshots += 1;
+      let counted = true;
+      const markAnswered = () => {
+        resolveAnswered();
+        if (!counted) return;
+        counted = false;
+        pendingSnapshots -= 1;
+        if (pendingSnapshots === 0 && closeWhenAnswered) socket.destroy();
+      };
       void this.handlers
         .onSnapshot(message, answered)
         .finally(() => snapshotIds.delete(message.id))
@@ -783,19 +845,17 @@ export class SessionIpcServer {
           if (!sendJson(socket, response, afterResponse)) afterResponse();
         })
         .catch((err) => {
-          const detail = errorMessage(err);
-          if (
-            !sendError(
-              socket,
-              "snapshot_failed",
-              detail,
-              message.id,
-              true,
-              markAnswered,
-            )
-          ) {
-            markAnswered();
-          }
+          const payload: ErrorMessage & { recovery_path?: string } = {
+            type: "error",
+            code: "snapshot_failed",
+            message: errorMessage(err),
+            id: message.id,
+            final: true,
+          };
+          // the only copy of the VM's own disk: say where, not only in prose
+          const recovery = (err as { recoveryPath?: unknown }).recoveryPath;
+          if (typeof recovery === "string") payload.recovery_path = recovery;
+          if (!sendJson(socket, payload, markAnswered)) markAnswered();
         });
     };
 
