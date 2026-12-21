@@ -164,7 +164,11 @@ test("closing a VM during its --version check starts no daemon and ends the chec
 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cancel-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const vmm = path.join(dir, "qemu-system-aarch64");
+  // named for the host's architecture (the image's)
+  const vmm = path.join(
+    dir,
+    process.arch === "x64" ? "qemu-system-x86_64" : "qemu-system-aarch64",
+  );
   // answers --version after 600 ms (as a slow disk might)
   fs.writeFileSync(
     vmm,

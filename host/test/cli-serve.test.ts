@@ -1002,7 +1002,10 @@ test("serve (native cli): a detached serve's handshake and log stay out of the V
     p.on("close", () => resolve(out.trim()));
   });
   const watchdogs = pgrep.split("\n").filter(Boolean).map(Number);
-  assert.ok(watchdogs.length > 0, "the VMM's watchdog is found");
+  // macOS always has one (Linux uses PR_SET_PDEATHSIG instead)
+  if (process.platform === "darwin") {
+    assert.ok(watchdogs.length > 0, "the VMM's watchdog is found");
+  }
   for (const pid of [ready.vmmPid, ...watchdogs]) {
     const fds = await lsof(pid);
     if (!fds) return t.skip("lsof unavailable");
@@ -1177,7 +1180,7 @@ for (const [name, cli] of clis()) {
       "/bin/sh",
       [
         "-c",
-        'head -c 1000000 /dev/zero & exec "$@"',
+        'head -c 64000000 /dev/zero & exec "$@"',
         "sh",
         ...cli,
         "serve",
@@ -1207,8 +1210,17 @@ for (const [name, cli] of clis()) {
         // gone
       }
     });
+    // the handoff must still be held (the pipe full) for this to test it
+    const settled = await Promise.race([
+      exited.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 200)),
+    ]);
+    if (settled) {
+      child.stdout!.resume();
+      return t.skip("the handoff could not be held (the pipe did not fill)");
+    }
     process.kill(ready.vmmPid, "SIGKILL");
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 1000));
     child.stdout!.resume();
     assert.equal(await within(exited, 30_000, "the launcher"), 1, stderr);
     assert.match(stderr, /stopped right after its ready line/);
