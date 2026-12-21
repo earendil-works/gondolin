@@ -6,9 +6,11 @@
 # under Firecracker's jailer, which needs root. Requires passwordless sudo.
 set -eu
 : "${GONDOLIN_DAEMON_BIN:?set GONDOLIN_DAEMON_BIN to the gondolind binary}"
-# setsid: sudo does not relay signals sent from the command's own process
-# group, which the SDK (our parent) would share without it
-exec setsid sudo -n env \
+# no setsid: the SDK starts its daemon in a session of its own already (so
+# sudo relays the SDK's signals, which come from another process group), and
+# setsid in a process group leader forks and exits at once, which the SDK
+# took for the daemon exiting
+exec sudo -n env \
   PATH="$PATH" \
   HOME=/root \
   XDG_CACHE_HOME=/root/.cache \
