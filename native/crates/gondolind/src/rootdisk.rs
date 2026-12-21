@@ -1401,9 +1401,11 @@ mod tests {
             eprintln!("skipped: no block device in /dev");
             return;
         };
-        // the caller's own raw device: attached as is, not exportable
+        // the caller's own raw device: attached as is (by its real path: a
+        // /dev symlink such as /dev/gpt-auto-root resolves), not exportable
         let vm = prepare_disk(disk(None, &dev, "raw"), &t.0, None).unwrap();
-        assert_eq!(vm.root_disk.unwrap().path, dev.display().to_string());
+        let real = std::fs::canonicalize(&dev).unwrap();
+        assert_eq!(vm.root_disk.unwrap().path, real.display().to_string());
         let mut vm = crate::tests::test_vm();
         vm.root_disk = Some(disk(None, &dev, "raw"));
         assert_eq!(prepare(&mut vm, &t.0, true, None).unwrap().overlay, None);
@@ -1539,9 +1541,12 @@ mod tests {
         let err = lock_own_disk(&vm(&b)).unwrap_err();
         assert!(err.contains("in use by another VM"), "{err}");
         assert!(waiter.check().is_ok());
-        // B replaced under its path: the next VMM start is refused
-        std::fs::remove_file(&b).unwrap();
-        std::fs::write(&b, vec![2u8; 4096]).unwrap();
+        // B replaced under its path: the next VMM start is refused (renamed
+        // over it while it still exists, so the new file has another inode;
+        // a delete and recreate can reuse the number on Linux)
+        let replacement = t.0.join("b.new");
+        std::fs::write(&replacement, vec![2u8; 4096]).unwrap();
+        std::fs::rename(&replacement, &b).unwrap();
         assert!(waiter.check().unwrap_err().contains("replaced"));
     }
 
