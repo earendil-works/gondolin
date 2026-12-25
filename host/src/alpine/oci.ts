@@ -7,6 +7,7 @@ import type {
   ContainerRuntime,
   OciPullPolicy,
 } from "../build/config.ts";
+import { hasSymlinkComponent } from "./rootfs.ts";
 import {
   TAR_TYPE_GNU_LONGLINK,
   TAR_TYPE_GNU_LONGNAME,
@@ -33,6 +34,12 @@ interface OciExportOptions extends OciRootfsOptions {
   log: (msg: string) => void;
   /** callback for tar ownership metadata */
   ownershipSink?: (entries: RootfsOwnershipEntry[]) => void;
+}
+
+/** ownership and permissions of an archived rootfs path */
+interface TarMetadataEntry extends RootfsOwnershipEntry {
+  /** permission bits, including setuid, setgid and sticky */
+  mode: number;
 }
 
 interface OciResolvedDigest {
@@ -75,9 +82,10 @@ export function exportOciRootfs(opts: OciExportOptions): OciResolvedSource {
 
   try {
     runContainerCommand(runtime, ["export", containerId, "-o", exportTar]);
-    const ownershipEntries = readTarOwnershipEntries(exportTar);
-    opts.ownershipSink?.(ownershipEntries);
+    const entries = readTarMetadataEntries(exportTar);
+    opts.ownershipSink?.(entries);
     extractTarFile(exportTar, opts.targetDir);
+    restoreArchivedModes(opts.targetDir, entries);
   } finally {
     try {
       runContainerCommand(runtime, ["rm", "-f", containerId]);
@@ -443,8 +451,8 @@ function commandOutputToString(value: unknown): string {
 
 const TAR_BLOCK_SIZE = 512;
 
-function readTarOwnershipEntries(tarPath: string): RootfsOwnershipEntry[] {
-  const entries = new Map<string, RootfsOwnershipEntry>();
+function readTarMetadataEntries(tarPath: string): TarMetadataEntry[] {
+  const entries = new Map<string, TarMetadataEntry>();
 
   const stat = fs.statSync(tarPath);
   const fd = fs.openSync(tarPath, "r");
@@ -462,6 +470,7 @@ function readTarOwnershipEntries(tarPath: string): RootfsOwnershipEntry[] {
       }
 
       const name = readTarString(header, 0, 100);
+      const mode = parseTarNumber(header.subarray(100, 108)) & 0o7777;
       const uid = parseTarNumber(header.subarray(108, 116));
       const gid = parseTarNumber(header.subarray(116, 124));
       const size = parseTarNumber(header.subarray(124, 136));
@@ -541,6 +550,7 @@ function readTarOwnershipEntries(tarPath: string): RootfsOwnershipEntry[] {
           path: normalizedPath,
           uid: effectiveUid,
           gid: effectiveGid,
+          mode,
         });
       }
 
@@ -685,6 +695,39 @@ function extractTarFile(tarPath: string, destDir: string): void {
   }
 }
 
+/**
+ * Restore the archived permission bits.
+ *
+ * As a non-root user tar applies the umask and drops the setuid, setgid and
+ * sticky bits. Its `-p` is no portable fix: bsdtar still drops setuid and
+ * setgid when the extracted file's owner differs from the archived one.
+ */
+function restoreArchivedModes(
+  rootfsDir: string,
+  entries: TarMetadataEntry[],
+): void {
+  for (const entry of entries) {
+    const hostPath = path.join(rootfsDir, entry.path);
+    const st = fs.lstatSync(hostPath, { throwIfNoEntry: false });
+    // chmod follows symlinks, which may still point outside the rootfs here
+    if (
+      !st ||
+      st.isSymbolicLink() ||
+      (st.mode & 0o7777) === entry.mode ||
+      hasSymlinkComponent(hostPath, rootfsDir)
+    ) {
+      continue;
+    }
+
+    // Only a member of the file's group may set setgid; the archived group is
+    // applied to the image later
+    if ((entry.mode & 0o2000) !== 0) {
+      fs.chownSync(hostPath, -1, process.getgid!());
+    }
+    fs.chmodSync(hostPath, entry.mode);
+  }
+}
+
 export const __test = {
-  readTarOwnershipEntries,
+  readTarMetadataEntries,
 };
