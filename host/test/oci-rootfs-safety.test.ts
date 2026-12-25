@@ -21,7 +21,11 @@ interface TarFixtureEntry {
   /** tar entry path */
   name: string;
   /** tar entry type flag */
-  type: "0" | "5";
+  type: "0" | "2" | "5";
+  /** permission bits (default: 0755 for directories, else 0644) */
+  mode?: number;
+  /** symlink target */
+  linkName?: string;
   /** tar entry owner uid */
   uid: number;
   /** tar entry owner gid */
@@ -39,12 +43,18 @@ function createTarArchive(entries: TarFixtureEntry[]): Buffer {
     const header = Buffer.alloc(512, 0);
 
     writeTarString(header, 0, 100, entry.name);
-    writeTarOctal(header, 100, 8, entry.type === "5" ? 0o755 : 0o644);
+    writeTarOctal(
+      header,
+      100,
+      8,
+      entry.mode ?? (entry.type === "5" ? 0o755 : 0o644),
+    );
     writeTarOctal(header, 108, 8, entry.uid);
     writeTarOctal(header, 116, 8, entry.gid);
     writeTarOctal(header, 124, 12, size);
     writeTarOctal(header, 136, 12, 0);
     header[156] = entry.type.charCodeAt(0);
+    writeTarString(header, 157, 100, entry.linkName ?? "");
     writeTarString(header, 257, 6, "ustar");
     writeTarString(header, 263, 2, "00");
 
@@ -204,7 +214,7 @@ test("oci rootfs: buildOciCreateArgs includes dummy command", () => {
   ]);
 });
 
-test("oci rootfs: tar ownership parser preserves uid/gid metadata", () => {
+test("oci rootfs: tar ownership parser preserves uid/gid/mode metadata", () => {
   const tmp = fs.mkdtempSync(
     path.join(os.tmpdir(), "gondolin-oci-tar-owners-"),
   );
@@ -242,17 +252,88 @@ test("oci rootfs: tar ownership parser preserves uid/gid metadata", () => {
 
     fs.writeFileSync(tarPath, archive);
 
-    const ownership = ociTest.readTarOwnershipEntries(tarPath);
+    const ownership = ociTest.readTarMetadataEntries(tarPath);
     ownership.sort((a, b) => a.path.localeCompare(b.path));
 
     assert.deepEqual(ownership, [
-      { path: "etc", uid: 0, gid: 0 },
-      { path: "home/myuser", uid: 1001, gid: 1001 },
-      { path: "home/myuser/.profile", uid: 1001, gid: 1001 },
+      { path: "etc", uid: 0, gid: 0, mode: 0o755 },
+      { path: "home/myuser", uid: 1001, gid: 1001, mode: 0o755 },
+      { path: "home/myuser/.profile", uid: 1001, gid: 1001, mode: 0o644 },
     ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// https://github.com/earendil-works/gondolin/issues/164
+test("oci rootfs: extraction keeps archived modes under a strict umask", (t) => {
+  // World-writable parent with a foreign group on macOS, where setgid needs care
+  const tmp = fs.mkdtempSync("/tmp/gondolin-oci-modes-");
+  const binDir = path.join(tmp, "bin");
+  const rootfsDir = path.join(tmp, "rootfs");
+  const outside = path.join(tmp, "outside");
+  const oldPath = process.env.PATH;
+  const oldUmask = process.umask(0o077);
+  t.after(() => {
+    process.umask(oldUmask);
+    process.env.PATH = oldPath;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const modes: Record<string, number> = {
+    usr: 0o755,
+    "usr/su": 0o4755,
+    "usr/wall": 0o2755,
+    "usr/secret": 0o640,
+    tmp: 0o1777,
+  };
+  const owner = { uid: 0, gid: 0 };
+  const archive = createTarArchive([
+    { name: "usr/", type: "5", mode: modes.usr, ...owner },
+    { name: "usr/su", type: "0", mode: modes["usr/su"], ...owner },
+    { name: "usr/wall", type: "0", mode: modes["usr/wall"], ...owner },
+    { name: "usr/secret", type: "0", mode: modes["usr/secret"], ...owner },
+    { name: "tmp/", type: "5", mode: modes.tmp, ...owner },
+    // A symlink's own mode must not reach the host file it points to
+    { name: "link", type: "2", mode: 0o777, linkName: outside, ...owner },
+  ]);
+
+  fs.mkdirSync(binDir);
+  fs.mkdirSync(rootfsDir);
+  fs.writeFileSync(outside, "host file\n", { mode: 0o600 });
+  fs.writeFileSync(path.join(tmp, "image.tar"), archive);
+  fs.writeFileSync(
+    path.join(binDir, "docker"),
+    `#!/bin/sh
+case "$1" in
+  create) echo container-id ;;
+  image) echo '["alpine@sha256:${"4".repeat(64)}"]' ;;
+  export) cp "${tmp}/image.tar" "$4" ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${binDir}:${oldPath ?? ""}`;
+
+  exportOciRootfs({
+    arch: "x86_64",
+    image: "alpine",
+    runtime: "docker",
+    pullPolicy: "never",
+    workDir: tmp,
+    targetDir: rootfsDir,
+    log: () => {},
+  });
+
+  const modeOf = (file: string) => fs.statSync(file).mode & 0o7777;
+  const extracted = Object.fromEntries(
+    Object.keys(modes).map((name) => [
+      name,
+      modeOf(path.join(rootfsDir, name)),
+    ]),
+  );
+  assert.deepEqual(extracted, modes);
+  assert.equal(modeOf(outside), 0o600);
 });
 
 test("oci rootfs: pullPolicy always tolerates large pull output", () => {
