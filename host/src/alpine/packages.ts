@@ -180,7 +180,13 @@ async function resolveAndDownload(
     const meta = pkgMeta.get(pkgName)!;
     const repo = pkgRepo.get(pkgName)!;
     const apkFilename = `${pkgName}-${meta.V}.apk`;
-    const apkPath = path.join(cacheDir, `${arch}-${apkFilename}`);
+    // Alpine releases rebuild the same name-version against other libraries, so
+    // only the index checksum identifies a package (by repo if it has none)
+    const cacheKey = (meta.C ?? repo).replace(/[^A-Za-z0-9]+/g, "_");
+    const apkPath = path.join(
+      cacheDir,
+      `${arch}-${pkgName}-${meta.V}-${cacheKey}.apk`,
+    );
 
     if (!fs.existsSync(apkPath)) {
       const url = `${repo}/${arch}/${apkFilename}`;
