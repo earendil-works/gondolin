@@ -27,6 +27,7 @@ All notable changes to Gondolin are documented here.
 - Fix a failed daemon `start` changing the session's configuration (the root disk's preparation rewrote it before the start could still fail); a retry now starts from the configuration as given.
 - Image builds: a fixed `rootfs.sizeMb` must now also hold the 16 MiB journal and be at least 48 MiB (a smaller one is refused; one too small for the files fails with mke2fs's error and the reason), and the build checks that the image has its journal.
 - An older SDK or `gondolind` cannot boot a used journaled disk read-only: upgrade both before using a journaled image, or pin the previous image (`GONDOLIN_DEFAULT_IMAGE=alpine-base:0.5.0`; `docs/upgrading.md`). The image release waits for this package (`RELEASING.md`).
+- Fix image builds reusing a cached `.apk` from another Alpine release when both publish the same package version, which left programs such as `node` with missing shared libraries; cached packages are now also keyed on their index checksum. #224
 
 ## 0.15.0
 

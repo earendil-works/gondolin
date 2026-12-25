@@ -197,6 +197,86 @@ test("build cache: installPackages refreshes stale indexes on 404", async () => 
   }
 });
 
+test("build cache: installPackages keeps same-version packages of different releases apart", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cache-"));
+  const cacheDir = path.join(tmp, "cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const apks = new Map<string, Buffer>();
+  const addRelease = (release: string, checksum?: string) => {
+    const repo = `https://mirror.example/alpine/${release}/main`;
+    fs.writeFileSync(
+      path.join(
+        cacheDir,
+        `APKINDEX-${repo.replace(/[^A-Za-z0-9]+/g, "_")}-x86_64`,
+      ),
+      `${checksum ? `C:${checksum}\n` : ""}P:nodejs\nV:24.24.0-r0\n`,
+    );
+    const apkDir = path.join(tmp, `apk-${release}`);
+    fs.mkdirSync(path.join(apkDir, "etc"), { recursive: true });
+    fs.writeFileSync(path.join(apkDir, "etc/built-for"), release);
+    const apkPath = path.join(tmp, `${release}.apk`);
+    child_process.execFileSync("tar", ["-czf", apkPath, "-C", apkDir, "etc"]);
+    const url = `${repo}/x86_64/nodejs-24.24.0-r0.apk`;
+    apks.set(url, fs.readFileSync(apkPath));
+    return { release, repo, url };
+  };
+  const releases = [
+    addRelease("v3.23", "Q1aeA9/ZpcjRC5LLutHiWxCbQAnF4="),
+    addRelease("v3.24", "Q1P3zmBN8PpoHLmLMIiVKb/y6p0PI="),
+    // Indexes without checksums
+    addRelease("custom-a"),
+    addRelease("custom-b"),
+  ];
+
+  const previousFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    urls.push(url);
+    const apk = apks.get(url);
+    return apk
+      ? new Response(new Uint8Array(apk), { status: 200 })
+      : new Response("not found", { status: 404 });
+  };
+
+  try {
+    // The second round must come from the cache
+    for (const round of [1, 2]) {
+      for (const { release, repo } of releases) {
+        const targetDir = path.join(tmp, `root-${round}-${release}`);
+        fs.mkdirSync(path.join(targetDir, "etc/apk"), { recursive: true });
+        fs.writeFileSync(
+          path.join(targetDir, "etc/apk/repositories"),
+          `${repo}\n`,
+        );
+        await installPackages(
+          targetDir,
+          ["nodejs"],
+          "x86_64",
+          cacheDir,
+          () => {},
+        );
+        assert.equal(
+          fs.readFileSync(path.join(targetDir, "etc/built-for"), "utf8"),
+          release,
+        );
+      }
+    }
+    assert.deepEqual(
+      urls,
+      releases.map(({ url }) => url),
+    );
+    assert.equal(
+      inspectAlpineBuildCache(cacheDir).packageArchiveCount,
+      releases.length,
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 function setupAgedIndexFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gondolin-cache-"));
   const cacheDir = path.join(tmp, "cache");
