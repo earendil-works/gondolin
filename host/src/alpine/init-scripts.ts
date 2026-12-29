@@ -314,9 +314,18 @@ if modprobe virtio_net > /dev/null 2>&1; then
   log "[init] loaded virtio_net"
 fi
 
+# OCI guests can lack iproute2/BusyBox even when they have a shell. Prefer
+# the guest's own ip and use the builder's static fallback otherwise.
+net_ip=""
 if command -v ip > /dev/null 2>&1; then
-  ip link set lo up || true
-  ip link set eth0 up || true
+  net_ip=ip
+elif [ -x /usr/libexec/gondolin/ip ]; then
+  net_ip=/usr/libexec/gondolin/ip
+fi
+
+if [ -n "$net_ip" ]; then
+  "$net_ip" link set lo up || true
+  "$net_ip" link set eth0 up || true
 elif command -v ifconfig > /dev/null 2>&1; then
   ifconfig lo up || true
   ifconfig eth0 up || true
@@ -329,20 +338,20 @@ fi
 net_configured=0
 case "\${gondolin_net}" in
   */*,*,*)
-    if command -v ip > /dev/null 2>&1; then
+    if [ -n "$net_ip" ]; then
       net_address="\${gondolin_net%%,*}"
       net_rest="\${gondolin_net#*,}"
       net_gateway="\${net_rest%%,*}"
       net_dns="\${net_rest#*,}"
-      if ip addr add "\${net_address}" brd + dev eth0 \
-        && ip route add default via "\${net_gateway}" dev eth0; then
+      if "$net_ip" addr add "\${net_address}" brd + dev eth0 \
+        && "$net_ip" route add default via "\${net_gateway}" dev eth0; then
         for net_server in $(printf "%s" "\${net_dns}" | tr '+' ' '); do
           printf "nameserver %s\\n" "\${net_server}"
         done > /etc/resolv.conf
         net_configured=1
       else
         log "[init] static network configuration failed, trying DHCP"
-        ip addr flush dev eth0 > /dev/null 2>&1 || true
+        "$net_ip" addr flush dev eth0 > /dev/null 2>&1 || true
       fi
     fi
     ;;

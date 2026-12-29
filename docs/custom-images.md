@@ -251,6 +251,12 @@ That is why OCI examples still use:
 - `alpine.kernelPackage` / `alpine.kernelImage`
 - `alpine.initramfsPackages`
 
+With the default guest init, OCI builds include a static `ip` applet for use
+when the image does not provide `ip` on its normal `PATH`. This fallback
+configures addresses and routes from `gondolin.net=`; it does not provide a
+DHCP client. An OCI guest that needs DHCP must include `udhcpc` and its lease
+script.
+
 ### Rootfs Configuration
 
 | Field | Type | Default | Description |

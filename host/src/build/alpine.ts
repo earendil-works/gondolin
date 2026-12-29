@@ -143,6 +143,27 @@ export async function buildAlpineImages(
     runPostBuildCommands(rootfsDir, postBuildCommands, arch, log);
   }
 
+  if (opts.ociRootfs && opts.rootfsInit === undefined) {
+    // Use Alpine's target-architecture static applet; the OCI guest can
+    // have a different libc. Stage only the binary, not the package's
+    // metadata or repositories, in the guest.
+    const netToolsDir = path.join(workDir, "oci-net-tools");
+    fs.rmSync(netToolsDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(netToolsDir, "etc/apk"), { recursive: true });
+    fs.copyFileSync(
+      path.join(initramfsDir, "etc/apk/repositories"),
+      path.join(netToolsDir, "etc/apk/repositories"),
+    );
+    log("Staging static ip fallback for the OCI rootfs");
+    await installPackages(netToolsDir, ["busybox-static"], arch, cacheDir, log);
+    // BusyBox dispatches to the ip applet using the executable's basename.
+    copyExecutable(
+      path.join(netToolsDir, "bin/busybox.static"),
+      path.join(rootfsDir, "usr/libexec/gondolin/ip"),
+      rootfsDir,
+    );
+  }
+
   copyExecutable(
     sandboxdBin,
     path.join(rootfsDir, "usr/bin/sandboxd"),

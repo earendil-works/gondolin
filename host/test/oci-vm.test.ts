@@ -75,7 +75,7 @@ test.after(() => {
   scheduleForceExit();
 });
 
-test("oci vm: debian rootfs boots and records resolved digest", {
+test("oci vm: debian rootfs boots with static networking and records resolved digest", {
   skip: vmSkipReason,
   timeout: timeoutMs,
 }, async (t) => {
@@ -118,6 +118,20 @@ test("oci vm: debian rootfs boots and records resolved digest", {
   const smoke = await vm.exec("cat /etc/os-release | head -n 1");
   assert.equal(smoke.exitCode, 0);
   assert.match(smoke.stdout, /Debian GNU\/Linux/i);
+
+  // Debian Slim has no ip on PATH; the builder supplies an init-only applet.
+  const network = await vm.exec([
+    "/bin/sh",
+    "-ec",
+    [
+      "if command -v ip; then exit 1; fi",
+      "grep -q 'gondolin.net=' /proc/cmdline",
+      "/usr/libexec/gondolin/ip -4 addr show dev eth0 | grep -q 'inet '",
+      "/usr/libexec/gondolin/ip -4 route show default | grep -q '^default via '",
+      "getent ahostsv4 example.com",
+    ].join("; "),
+  ]);
+  assert.equal(network.exitCode, 0, String(network.stderr));
 });
 
 test("oci vm: distroless rootfs boots via busybox shell bootstrap", {
